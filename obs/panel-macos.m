@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#include <string.h>
 #include "tally-unix.h"
 
 @interface TallyPanel : NSObject

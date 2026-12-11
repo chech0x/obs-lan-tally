@@ -30,13 +30,13 @@ linux_build() {
     read -r -a obsl <<< "$(pkg-config --libs libobs)"
     read -r -a qti <<< "$(pkg-config --cflags Qt6Widgets)"
     read -r -a qtl <<< "$(pkg-config --libs Qt6Widgets)"
-    "${CC:-cc}" -std=c11 -O2 -fPIC -fvisibility=hidden "${obsi[@]}" -Iobs -c obs/unix-plugin.c -o "$work/plugin.o"
+    "${CC:-cc}" -std=gnu11 -O2 -fPIC -fvisibility=hidden "${obsi[@]}" -Iobs -c obs/unix-plugin.c -o "$work/plugin.o"
     "${CXX:-c++}" -std=c++17 -O2 -fPIC -fvisibility=hidden "${obsi[@]}" "${qti[@]}" -Iobs -c obs/panel-linux.cpp -o "$work/panel.o"
     "${CXX:-c++}" -shared -Wl,--no-undefined -o "$binary" "$work/plugin.o" "$work/panel.o" "$cargo_dir/release/libobs_tally_lan.a" \
         "${obsl[@]}" -lobs-frontend-api "${qtl[@]}" -pthread -ldl -lm -lrt -lutil
     readelf -h "$binary" | grep -F 'Advanced Micro Devices X86-64'
     if ldd "$binary" | tee "$work/deps.txt" | grep 'not found'; then return 3; fi
-    "${CC:-cc}" -std=c11 -O2 "${obsi[@]}" -Iobs tests/unix_module_smoke.c "${obsl[@]}" -o "$work/smoke"
+    "${CC:-cc}" -std=gnu11 -O2 "${obsi[@]}" -Iobs tests/unix_module_smoke.c "${obsl[@]}" -o "$work/smoke"
     XDG_CONFIG_HOME="$work/config" "$work/smoke" "$binary" "$plugin/data"
     tar -czf "$root/dist/obs-lan-tally-v$version-linux-x86_64.tar.gz" -C "$work/stage" obs-lan-tally
 }

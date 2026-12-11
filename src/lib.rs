@@ -54,7 +54,9 @@ async fn ws(st:State<Project>,headers:HeaderMap,uri:Uri,upgrade:WebSocketUpgrade
     })
 }
 async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>){
-    let mut heartbeat=tokio::time::interval(Duration::from_secs(1));
+    let cadence=Duration::from_secs(1);
+    if !send_snapshot(&mut socket,&mut snapshots).await{return}
+    let mut heartbeat=tokio::time::interval_at(tokio::time::Instant::now()+cadence,cadence);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         tokio::select!{
@@ -65,9 +67,12 @@ async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>){
                 _=>break, // Read-only: reject all app messages and close.
             }},
         }
-        let payload={serde_json::to_string(&*snapshots.borrow_and_update()).unwrap_or_default()};
-        if !matches!(tokio::time::timeout(Duration::from_secs(1),socket.send(Message::Text(payload.into()))).await,Ok(Ok(()))){break}
+        if !send_snapshot(&mut socket,&mut snapshots).await{break}
     }
+}
+async fn send_snapshot(socket:&mut WebSocket,snapshots:&mut watch::Receiver<View>)->bool{
+    let payload={serde_json::to_string(&*snapshots.borrow_and_update()).unwrap_or_default()};
+    matches!(tokio::time::timeout(Duration::from_secs(1),socket.send(Message::Text(payload.into()))).await,Ok(Ok(())))
 }
 struct Pixels { role:Role,revision:u64,rgba:Vec<u8>,width:u16,height:u16 }
 async fn thumbnail(State(st):State<Project>,Path((name,revision)):Path<(String,u64)>,h:HeaderMap,uri:Uri)->Response{

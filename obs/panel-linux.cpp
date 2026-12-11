@@ -15,7 +15,7 @@
 #include <array>
 
 namespace {
-constexpr auto palette = "QDialog { background:#151934; color:#f7f8ff; }"
+constexpr auto tally_style = "QDialog { background:#151934; color:#f7f8ff; }"
     "QLabel,QCheckBox { color:#f7f8ff; }"
     "QPushButton { background:#2d3558; color:#f7f8ff; border:1px solid #576082; padding:7px; border-radius:5px; }"
     "QPushButton:disabled { color:#aab0c7; } QLineEdit { background:#232742; color:#f7f8ff; padding:6px; }";
@@ -23,7 +23,7 @@ class Panel final : public QDialog {
 public:
     explicit Panel(QWidget *owner):QDialog(owner,Qt::Window|Qt::WindowStaysOnTopHint){
         setWindowTitle(QStringLiteral("OBS Tally LAN"));
-        setStyleSheet(QLatin1String(palette));
+        setStyleSheet(QLatin1String(tally_style));
         setMinimumWidth(445);
         auto *layout=new QVBoxLayout(this);layout->setContentsMargins(18,14,18,14);
         auto *heading=new QLabel(QStringLiteral("Panel de Tally local"),this);
