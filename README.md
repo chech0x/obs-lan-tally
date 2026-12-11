@@ -9,7 +9,7 @@ Tally de solo lectura para operadores de cámaras. OBS entrega las escenas Progr
 
 ## Prueba en Windows
 
-Este primer piloto está orientado a Windows x64 y fue compilado contra OBS Studio 33.1.0-beta1. El servidor Rust es portable, pero el panel nativo de macOS todavía no está implementado.
+Esta prueba local usa Windows x64 y OBS Studio 33.1.0-beta1. Para las descargas, la instalación en macOS Apple Silicon o Ubuntu y los detalles de compatibilidad, consulta la [guía de compilación y releases](docs/releases.md).
 
 1. Ten OBS Studio 33.1.0-beta1 x64, Rust con toolchain MSVC y Visual Studio Build Tools 2022 con C++ x64.
 2. En PowerShell, desde este repositorio: `powershell -ExecutionPolicy RemoteSigned -File .\obs\build-windows.ps1`. La primera compilación puede descargar crates y los headers oficiales de OBS. En instalaciones no estándar, pasa `-ObsRoot 'C:\ruta\obs-studio'`.
