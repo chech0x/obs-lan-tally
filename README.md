@@ -1,0 +1,29 @@
+# OBS LAN Tally
+
+Tally de solo lectura para operadores de cámaras. OBS entrega las escenas Program y Preview al plugin por su API nativa. El servidor Rust manda una captura inicial y cada cambio por WebSocket al teléfono, sin activar obs-websocket ni usar contraseñas de OBS. Program es rojo; Preview es verde. Si se pierde la conexión, la página quita las dos señales de color y muestra **Sin señal**. Al desactivar Modo estudio, Preview no conserva la última escena.
+
+## Prueba en Windows
+
+Este primer piloto está orientado a Windows x64 y fue compilado contra OBS Studio 33.1.0-beta1. El servidor Rust es portable, pero el panel nativo de macOS todavía no está implementado.
+
+1. Ten OBS Studio 33.1.0-beta1 x64, Rust con toolchain MSVC y Visual Studio Build Tools 2022 con C++ x64.
+2. En PowerShell, desde este repositorio: `powershell -ExecutionPolicy RemoteSigned -File .\obs\build-windows.ps1`. La primera compilación puede descargar crates y los headers oficiales de OBS. En instalaciones no estándar, pasa `-ObsRoot 'C:\ruta\obs-studio'`.
+3. Ejecuta `powershell -ExecutionPolicy RemoteSigned -File .\obs\try-portable.ps1`. Esta copia usa otra configuración y no modifica tu OBS habitual.
+4. En el OBS portátil, abre **Herramientas → OBS Tally LAN → Iniciar Tally**. Activa **Modo estudio** en OBS si quieres mostrar Preview. Escanea el QR desde un teléfono en la misma Wi-Fi. Si .local no responde, pulsa Mostrar QR por IP.
+5. Haz una transición y comprueba que cambie Program; cambia Preview sin cortar al aire; desactiva Modo estudio; detén el Tally y verifica que el teléfono marque **Sin señal**.
+
+El servidor permanece en ejecución si escondes el panel. Para detenerlo, abre el panel y pulsa **Detener Tally**, o cierra la instancia de OBS. Cada inicio genera una nueva clave. Comparte solo el QR de la sesión y solo en una red local de confianza. No abras o redirijas el puerto TCP 8773 a internet. El servicio usa HTTP/WS sin cifrado y solo escucha en la IPv4 seleccionada. Si Windows Firewall pregunta, permite únicamente redes privadas. En redes con aislamiento de clientes, el teléfono no podrá acceder al computador.
+
+## Pruebas
+
+`cargo test --locked` prueba eventos por WebSocket real, estado inicial, cierre, segundo proceso bloqueado por puerto, suscripción tras reconexión, validación de clave y origen, rechazo de mensajes de control y ocultación de Preview sin Modo estudio.
+
+Referencias: [OBS Frontend API](https://docs.obsproject.com/reference-frontend-api), [RFC 6762: mDNS](https://www.rfc-editor.org/rfc/rfc6762).
+
+## Miniaturas de escena
+
+Cuando cambia Program o Preview, el teléfono primero actualiza el nombre y la señal. OBS genera en paralelo una sola miniatura JPEG por rol cambiado, hasta 320 px en su lado largo. No es video: la miniatura representa el momento del cambio. Solo conserva la imagen vigente en memoria, descarta capturas atrasadas y borra las imágenes al perder señal o desactivar Studio para Preview. El enlace/QR da acceso a las miniaturas: compártelo solo con operadores autorizados.
+
+El QR abre `.local` por defecto. Si tu red no resuelve mDNS, pulsa **Mostrar QR por IP** o **Copiar enlace IP**. El panel usa la misma paleta del panel de radio.
+
+Prueba nativa de miniaturas con dos escenas sintéticas, instalada en el mismo directorio que OBS, sin tocar el perfil: `powershell -ExecutionPolicy RemoteSigned -File .\obs\check-thumbnails.ps1`. Requiere FFmpeg y Python en PATH. La prueba lógica de pantalla: `node tests/screen.mjs`.
