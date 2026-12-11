@@ -55,8 +55,11 @@ async fn native_socket_first_current_update_disconnection_and_restart(){
     req.headers_mut().insert("Origin",origin.parse().unwrap());
     let (mut ws,_)=connect_async(req).await.unwrap();
     assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("En vivo"));
+    let stopping=Instant::now();
     drop(server);
-    assert!(!matches!(tokio::time::timeout(Duration::from_secs(2),ws.next()).await.unwrap(),Some(Ok(Message::Text(_)))));
+    let close=tokio::time::timeout(Duration::from_secs(1),ws.next()).await.unwrap();
+    assert!(matches!(close,Some(Ok(Message::Close(Some(frame)))) if frame.code==tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away), "expected orderly server close");
+    assert!(stopping.elapsed()<Duration::from_secs(1),"bounded even if the peer has not answered close");
     let restarted=Server::start(Ipv4Addr::LOCALHOST,address.port(),false).unwrap();
     assert!(restarted.address==address);
 }
@@ -124,18 +127,26 @@ fn native_mdns_peer_advertises_the_qr_host_not_service_name(){
     let browse=ServiceDaemon::new().unwrap();
     let events=browse.browse("_http._tcp.local.").unwrap();
     let until=Instant::now()+Duration::from_secs(6);
-    let mut found=false;
+    let mut found=None;
     while let Some(remaining)=until.checked_duration_since(Instant::now()) {
         let Ok(event)=events.recv_timeout(remaining) else{break};
         if let ServiceEvent::ServiceResolved(info)=event{
             if info.get_hostname().trim_end_matches('.')==host&&info.get_port()==server.address.port(){
-                assert!(info.get_addresses_v4().contains(&ip));found=true;break;
+                assert!(info.get_addresses_v4().contains(&ip));found=Some(info.get_fullname().to_owned());break;
             }
         }
     }
+    let name=found.expect("DNS-SD peer did not see the intended hostname");
+    drop(server);
+    let until=Instant::now()+Duration::from_secs(5);
+    let mut removed=false;
+    while let Some(remaining)=until.checked_duration_since(Instant::now()) {
+        let Ok(event)=events.recv_timeout(remaining) else{break};
+        if matches!(event,ServiceEvent::ServiceRemoved(_,ref old) if *old==name){removed=true;break}
+    }
     if let Ok(done)=browse.shutdown(){let _=done.recv_timeout(Duration::from_millis(300));}
-    assert!(found,"DNS-SD peer did not see the intended hostname");
-    println!("mDNS peer resolved the QR hostname/address and HTTP port");
+    assert!(removed,"DNS-SD peer did not receive the published service goodbye");
+    println!("mDNS peer saw the QR hostname, HTTP port, and withdrawal on stop");
 }
 
 #[test]

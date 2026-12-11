@@ -10,6 +10,7 @@ OBS_DECLARE_MODULE();
 extern int tally_start(void);
 extern int tally_start_alternate(void);
 extern void tally_stop(void);
+extern uint16_t tally_bound_port(void);
 extern void tally_publish(const char *program,const char *preview,bool studio,uint64_t *revisions);
 extern void tally_pixels(uint8_t role,uint64_t revision,const uint8_t *data,size_t stride,uint16_t w,uint16_t h);
 static bool running=false,closed=false;
@@ -114,15 +115,27 @@ static void snapshot(void){
     if(program)obs_source_release(program);
     if(preview)obs_source_release(preview);
 }
-bool tally_unix_active(void){ return running; }
+bool tally_unix_active(void){
+    if(running&&tally_health()!=1){
+        running=false;clear_capture();
+        blog(LOG_WARNING,"OBS Tally LAN: HTTP worker exited unexpectedly; explicit restart required");
+    }
+    return running;
+}
 int tally_unix_start(bool alternate){
     if(closed)return -2;
     const int result=alternate?tally_start_alternate():tally_start();
-    if(result>=0){running=true;snapshot();}
+    if(result>=0){running=true;if(tally_unix_active())snapshot();
+        blog(LOG_INFO,"OBS Tally LAN: start requested (port=%u)",(unsigned)tally_bound_port());}
+    else blog(LOG_WARNING,"OBS Tally LAN: start failed (code=%d)",result);
     return result;
 }
 void tally_unix_stop(void){
-    if(running){running=false;clear_capture();tally_stop();}
+    if(running){
+        const uint16_t port=tally_bound_port();
+        running=false;clear_capture();tally_stop();
+        blog(LOG_INFO,"OBS Tally LAN: stopped (port=%u)",(unsigned)port);
+    }else tally_stop();
 }
 static void tools_menu(void *data){(void)data;if(!closed)tally_ui_show();}
 static void events(enum obs_frontend_event event,void *data){

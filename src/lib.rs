@@ -1,4 +1,4 @@
-use axum::{extract::{State,Path,ws::{WebSocketUpgrade,WebSocket,Message}},http::{header,HeaderMap,StatusCode,Uri},response::{IntoResponse,Response},routing::get,Router};
+use axum::{extract::{State,Path,ws::{WebSocketUpgrade,WebSocket,Message,CloseFrame,close_code}},http::{header,HeaderMap,StatusCode,Uri},response::{IntoResponse,Response},routing::get,Router};
 use serde::Serialize;
 use std::{ffi::{CStr,c_char},net::{Ipv4Addr,SocketAddrV4,TcpListener,UdpSocket},sync::{Arc,Mutex},thread,time::Duration};
 use tokio::sync::{oneshot,watch};
@@ -27,7 +27,7 @@ fn random_key()->std::io::Result<String>{
 #[derive(Clone)]
 struct Project {
     key:Arc<str>,host:Arc<str>,alt:Arc<str>, snapshots:watch::Receiver<View>, images:Arc<Mutex<Thumbnails>>,
-    clients:Arc<tokio::sync::Semaphore>,
+    clients:Arc<tokio::sync::Semaphore>, stopping:watch::Receiver<bool>,
 }
 fn asset(headers:HeaderMap, st:Project, ty:&'static str, body:&'static str)->Response {
     if !host_ok(&headers,&st){return StatusCode::FORBIDDEN.into_response()}
@@ -39,7 +39,7 @@ fn asset(headers:HeaderMap, st:Project, ty:&'static str, body:&'static str)->Res
 }
 fn host_ok(headers:&HeaderMap,st:&Project)->bool{
     let h=headers.get(header::HOST).and_then(|v|v.to_str().ok());
-    h==Some(&st.host)||(!st.alt.is_empty()&&h==Some(&st.alt))
+    !*st.stopping.borrow()&&(h==Some(&st.host)||(!st.alt.is_empty()&&h==Some(&st.alt)))
 }
 async fn ws(st:State<Project>,headers:HeaderMap,uri:Uri,upgrade:WebSocketUpgrade)->Response{
     let st=st.0;
@@ -50,16 +50,19 @@ async fn ws(st:State<Project>,headers:HeaderMap,uri:Uri,upgrade:WebSocketUpgrade
     }
     let Ok(lease)=st.clients.clone().try_acquire_owned() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
     upgrade.max_message_size(1024).max_frame_size(1024).on_upgrade(move |socket|async move{
-        let _lease=lease; serve_socket(socket,st.snapshots).await
+        let _lease=lease; serve_socket(socket,st.snapshots,st.stopping).await
     })
 }
-async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>){
+async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>,mut stopping:watch::Receiver<bool>){
     let cadence=Duration::from_secs(1);
+    if *stopping.borrow(){close_for_exit(&mut socket).await;return}
     if !send_snapshot(&mut socket,&mut snapshots).await{return}
     let mut heartbeat=tokio::time::interval_at(tokio::time::Instant::now()+cadence,cadence);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         tokio::select!{
+            biased;
+            _=wait_until_stopping(&mut stopping)=>{close_for_exit(&mut socket).await;break},
             _=heartbeat.tick()=>{},
             changed=snapshots.changed()=>{if changed.is_err(){break}},
             incoming=socket.recv()=>{match incoming{
@@ -69,6 +72,15 @@ async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>){
         }
         if !send_snapshot(&mut socket,&mut snapshots).await{break}
     }
+}
+const CLIENT_LIMIT:u32=32;
+async fn wait_until_stopping(stopping:&mut watch::Receiver<bool>){
+    let _=stopping.wait_for(|value|*value).await;
+}
+async fn close_for_exit(socket:&mut WebSocket){
+    let _=tokio::time::timeout(Duration::from_millis(150),socket.send(Message::Close(Some(CloseFrame{
+        code:close_code::AWAY,reason:"OBS Tally stopped".into(),
+    })))).await;
 }
 async fn send_snapshot(socket:&mut WebSocket,snapshots:&mut watch::Receiver<View>)->bool{
     let payload={serde_json::to_string(&*snapshots.borrow_and_update()).unwrap_or_default()};
@@ -129,9 +141,11 @@ impl Server {
             }
         })?;
         let (stop,stopped)=oneshot::channel();
+        let (stop_clients,stopping)=watch::channel(false);
+        let clients=Arc::new(tokio::sync::Semaphore::new(CLIENT_LIMIT as usize));
         let route=Project{
             key:key.clone().into(),host:address.to_string().into(),alt:hostname.as_ref().map(|h|format!("{h}:{}",address.port())).unwrap_or_default().into(), snapshots,
-            clients:Arc::new(tokio::sync::Semaphore::new(32)),images:images.clone()
+            clients:clients.clone(),stopping:stopping.clone(),images:images.clone()
         };
         let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let worker=thread::Builder::new().name("obs-tally-lan".into()).spawn(move||runtime.block_on(async move{
@@ -141,10 +155,26 @@ impl Server {
                 .route("/screen.css",get(|State(s):State<Project>,h:HeaderMap|async{asset(h,s,"text/css; charset=utf-8",include_str!("../web/screen.css"))}))
                 .route("/screen.js",get(|State(s):State<Project>,h:HeaderMap|async{asset(h,s,"text/javascript; charset=utf-8",include_str!("../web/screen.js"))}))
                 .route("/tally",get(ws)).route("/thumb/{role}/{revision}",get(thumbnail)).with_state(route);
-            tokio::select!{_=axum::serve(listener,router)=>{},_=stopped=>{}}
+            let mut http_stopping=stopping;
+            let service=std::future::IntoFuture::into_future(axum::serve(listener,router).with_graceful_shutdown(async move{
+                let _=http_stopping.wait_for(|value|*value).await;
+            }));
+            tokio::pin!(service);
+            tokio::select!{
+                _=&mut service=>{},
+                _=stopped=>{
+                    stop_clients.send_replace(true);
+                    let _=tokio::time::timeout(Duration::from_millis(600),async{
+                        let _=service.await;
+                        // Upgrades release their leases only after sending Close/1001.
+                        let _=clients.acquire_many(CLIENT_LIMIT).await;
+                    }).await;
+                }
+            }
         }))?;
         Ok(Self{address,key,hostname,tx,images,pixels:Some(pixels),encoder:Some(encoder),stop:Some(stop),thread:Some(worker),mdns})
     }
+    fn is_running(&self)->bool{self.thread.as_ref().is_some_and(|worker|!worker.is_finished())}
     pub fn set(&self,s:Snapshot)->(u64,u64){
         let Ok(mut state)=self.images.lock() else{return (0,0)};
         let changed=state.set(s);
@@ -163,11 +193,12 @@ impl Server {
 impl Drop for Server{
     fn drop(&mut self){
         if let Some(stop)=self.stop.take(){let _=stop.send(());}
+        let mdns_unregister=self.mdns.as_ref().and_then(|(daemon,name)|daemon.unregister(name).ok());
         if let Some(worker)=self.thread.take(){let _=worker.join();}
         self.pixels.take();
         if let Some(encoder)=self.encoder.take(){let _=encoder.join();}
-        if let Some((daemon,name))=self.mdns.take(){
-            if let Ok(result)=daemon.unregister(&name){let _=result.recv_timeout(Duration::from_millis(120));}
+        if let Some((daemon,_))=self.mdns.take(){
+            if let Some(result)=mdns_unregister{let _=result.recv_timeout(Duration::from_millis(120));}
             if let Ok(result)=daemon.shutdown(){let _=result.recv_timeout(Duration::from_millis(250));}
         }
     }
@@ -184,11 +215,14 @@ pub extern "C" fn tally_start()->i32{start_panel(false)}
 #[no_mangle]
 pub extern "C" fn tally_start_alternate()->i32{start_panel(true)}
 fn start_panel(alternate:bool)->i32{
-    let Ok(mut live)=PANEL.lock() else{return -2};
-    if live.is_some(){return 1}
     let test=std::env::var_os("OBS_TALLY_LOOPBACK_TEST").is_some();
     let Some(ip)=(if test{Some(Ipv4Addr::LOCALHOST)}else{preferred_ip()}) else{return -1};
-    let server=match Server::start_policy(ip,8773,!test,alternate){
+    start_panel_at(ip,8773,!test,alternate)
+}
+fn start_panel_at(ip:Ipv4Addr,port:u16,advertise:bool,alternate:bool)->i32{
+    let Ok(mut live)=PANEL.lock() else{return -2};
+    if live.as_ref().is_some_and(Server::is_running){return 1}
+    let server=match Server::start_policy(ip,port,advertise,alternate){
         Ok(server)=>server,
         Err(error) if error.kind()==std::io::ErrorKind::AddrInUse=>return -3,
         Err(_)=>return -2,
@@ -197,6 +231,14 @@ fn start_panel(alternate:bool)->i32{
 }
 #[no_mangle]
 pub extern "C" fn tally_stop(){if let Ok(mut s)=PANEL.lock(){drop(s.take());}}
+/// 1 listening worker, 0 explicitly stopped, -1 unexpected worker exit.
+#[no_mangle]
+pub extern "C" fn tally_health()->i32{
+    match PANEL.lock(){
+        Ok(slot)=>match slot.as_ref(){None=>0,Some(server) if server.is_running()=>1,Some(_)=>-1},
+        Err(_)=>-1,
+    }
+}
 /// # Safety
 /// Pointers are null or readable nul-terminated C strings, valid for this call.
 #[no_mangle]
@@ -225,7 +267,7 @@ pub unsafe extern "C" fn tally_pixels(role:u8,revision:u64,data:*const u8,stride
 pub unsafe extern "C" fn tally_url(mdns:bool,out:*mut u8,capacity:usize)->usize{
     if out.is_null(){return 0}
     let Ok(live)=PANEL.lock() else{return 0};
-    let Some(s)=live.as_ref() else{return 0};
+    let Some(s)=live.as_ref().filter(|s|s.is_running()) else{return 0};
     if mdns&&s.hostname.is_none(){return 0}
     let link=s.link(mdns);
     if link.len()>=capacity{return 0}
@@ -238,7 +280,7 @@ pub unsafe extern "C" fn tally_url(mdns:bool,out:*mut u8,capacity:usize)->usize{
 pub unsafe extern "C" fn tally_qr(mdns:bool,out:*mut u8,capacity:usize)->usize{
     if out.is_null(){return 0}
     let Ok(live)=PANEL.lock() else{return 0};
-    let Some(s)=live.as_ref() else{return 0};
+    let Some(s)=live.as_ref().filter(|s|s.is_running()) else{return 0};
     let Ok(code)=qrcode::QrCode::new(s.link(mdns)) else{return 0};
     let width=code.width();
     if width*width>capacity{return 0}
@@ -255,5 +297,54 @@ pub extern "C" fn tally_preferred_ipv4() -> u32 {
 }
 #[no_mangle]
 pub extern "C" fn tally_bound_port() -> u16 {
-    PANEL.lock().ok().and_then(|s|s.as_ref().map(|s|s.address.port())).unwrap_or_default()
+    PANEL.lock().ok().and_then(|s|s.as_ref().filter(|s|s.is_running()).map(|s|s.address.port())).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod worker_health_tests {
+    use super::*;
+    #[test]
+    fn dead_panel_worker_stays_failed_until_explicit_restart_and_rotates_key() {
+        let ip=Ipv4Addr::LOCALHOST;
+        assert_eq!(start_panel_at(ip,0,false,false),0);
+        assert_eq!(tally_health(),1);
+        let old_key={
+            let mut slot=PANEL.lock().unwrap();
+            let server=slot.as_mut().unwrap();
+            server.stop.take().unwrap().send(()).unwrap();
+            server.key.clone()
+        };
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        while tally_health()==1 && std::time::Instant::now()<deadline { thread::yield_now(); }
+        assert!(tally_health()<0);
+        assert!(tally_health()<0);
+        assert_eq!(tally_bound_port(),0);
+        let mut bytes=[0u8;256];
+        assert_eq!(unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())},0);
+        assert_eq!(unsafe{tally_qr(false,bytes.as_mut_ptr(),bytes.len())},0);
+        assert_eq!(start_panel_at(ip,0,false,false),0);
+        assert_eq!(tally_health(),1);
+        assert_ne!(PANEL.lock().unwrap().as_ref().unwrap().key,old_key);
+        tally_stop();
+        assert_eq!(tally_health(),0);
+
+        let existing=Server::start(ip,0,false).unwrap();
+        let busy=existing.address.port();
+        assert_eq!(start_panel_at(ip,busy,false,false),-3);
+        assert_eq!(tally_health(),0);
+        assert_eq!(start_panel_at(ip,busy,false,true),0);
+        let alternate=tally_bound_port();
+        assert_ne!(alternate,busy);
+        let size=unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())};
+        let link=std::str::from_utf8(&bytes[..size]).unwrap();
+        assert!(link.starts_with(&format!("http://127.0.0.1:{alternate}/#")));
+        let expected=qrcode::QrCode::new(link).unwrap();
+        let mut qr=[0u8;4096];
+        let side=unsafe{tally_qr(false,qr.as_mut_ptr(),qr.len())};
+        assert_eq!(side,expected.width());
+        for y in 0..side{for x in 0..side{assert_eq!(qr[y*side+x],u8::from(expected[(x,y)]==qrcode::Color::Dark));}}
+        assert!(std::net::TcpStream::connect(existing.address).is_ok());
+        tally_stop();
+        assert!(std::net::TcpStream::connect(existing.address).is_ok());
+    }
 }

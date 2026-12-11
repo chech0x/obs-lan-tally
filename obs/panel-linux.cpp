@@ -12,6 +12,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
+#include <QTimer>
 #include <array>
 
 namespace {
@@ -59,11 +60,13 @@ public:
         });
         connect(switchQr,&QPushButton::clicked,this,[this]{fallback=!fallback;refresh();});
         connect(pin,&QCheckBox::toggled,this,[this](bool value){setWindowFlag(Qt::WindowStaysOnTopHint,value);show();});
-        refresh();
+        auto *health=new QTimer(this);health->setInterval(500);
+        connect(health,&QTimer::timeout,this,[this]{if(online&&!tally_unix_active())refresh();});
+        health->start();refresh();
     }
     void refresh(){
-        const bool on=tally_unix_active();
-        status->setText(on?QStringLiteral("En línea. Escanea desde la misma Wi-Fi."):QStringLiteral("Detenido"));
+        const bool on=tally_unix_active();online=on;
+        status->setText(on?QStringLiteral("En línea. Escanea desde la misma Wi-Fi."):tally_health()<0?QStringLiteral("Se detuvo el servicio. Pulsa Iniciar Tally."):QStringLiteral("Detenido"));
         status->setStyleSheet(on?QStringLiteral("color:#9cf1bf;"):QStringLiteral("color:#ffafae;"));
         toggle->setText(on?QStringLiteral("Detener Tally"):QStringLiteral("Iniciar Tally"));
         auto get=[on](bool alt) {std::array<uint8_t,256> out{};return on&&tally_url(alt,out.data(),out.size())?QString::fromUtf8(reinterpret_cast<char *>(out.data())):QString{};};
@@ -86,7 +89,7 @@ private:
     QLabel *status{},*qr{};
     QLineEdit *mdns{},*ip{};
     QPushButton *toggle{},*copy{},*switchQr{};
-    bool fallback{};
+    bool fallback{},online{};
 };
 QPointer<Panel> panel;
 }

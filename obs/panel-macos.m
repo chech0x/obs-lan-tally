@@ -12,6 +12,8 @@
 @property(strong) NSButton *sendLinkButton;
 @property(strong) NSButton *switchQR;
 @property(assign) BOOL fallback;
+@property(assign) BOOL online;
+@property(strong) NSTimer *health;
 @end
 
 @implementation TallyPanel
@@ -27,8 +29,8 @@
     return [NSString stringWithUTF8String:(const char *)bytes] ?: @"";
 }
 - (void)refresh {
-    BOOL active=tally_unix_active();
-    self.status.stringValue=active?@"En línea. Escanea desde la misma Wi-Fi.":@"Detenido";
+    BOOL active=tally_unix_active();self.online=active;
+    self.status.stringValue=active?@"En línea. Escanea desde la misma Wi-Fi.":(tally_health()<0?@"Se detuvo el servicio. Pulsa Iniciar Tally.":@"Detenido");
     self.status.textColor=active?[NSColor colorWithRed:.61 green:.95 blue:.75 alpha:1]:
                                  [NSColor colorWithRed:1 green:.69 blue:.68 alpha:1];
     self.toggle.title=active?@"Detener Tally":@"Iniciar Tally";
@@ -113,6 +115,11 @@
     buttons.orientation=NSUserInterfaceLayoutOrientationHorizontal;[stack addArrangedSubview:buttons];
     NSButton *pin=[NSButton checkboxWithTitle:@"Siempre encima" target:self action:@selector(pin:)];
     pin.state=NSControlStateValueOn;[stack addArrangedSubview:pin];
+    __weak TallyPanel *weakSelf=self;
+    self.health=[NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(__unused NSTimer *timer){
+        TallyPanel *owner=weakSelf;
+        if(owner.online&&!tally_unix_active())[owner refresh];
+    }];
     [panel center];return panel;
 }
 @end
@@ -125,5 +132,5 @@ void tally_ui_show(void){
     }
 }
 void tally_ui_close(void){
-    @autoreleasepool { if(panel){[panel.window orderOut:nil];[panel.window close];panel=nil;} }
+    @autoreleasepool { if(panel){[panel.health invalidate];[panel.window orderOut:nil];[panel.window close];panel=nil;} }
 }
