@@ -11,14 +11,16 @@ class FakeImage extends Node {
   set src(val){this.url=val;loads.push(this);}
 }
 for (const key of ['signal','program','preview','program-name','preview-name','program-image','preview-image'])nodes.set(key,new Node(key));
+const timers=new Map; let nextTimer=0;
 class FakeWS {
   constructor(url){this.url=url;this.events=new Map;FakeWS.current=this;}
   addEventListener(name,callback){this.events.set(name,callback);}
+  close(){this.closed=true;}
   fire(name,payload){this.events.get(name)?.(payload);}
 }
 const context=vm.createContext({
   location:{hash:'#0123456789abcdef0123456789abcdef',pathname:'/',search:'',host:'127.0.0.1'},
-  history:{replaceState(){}},sessionStorage:{setItem(){}},setTimeout(){return 1;},clearTimeout(){},
+  history:{replaceState(){}},sessionStorage:{setItem(){}},setTimeout(f,ms){const id=++nextTimer;timers.set(id,{f,ms});return id;},clearTimeout(id){timers.delete(id);},
   WebSocket:FakeWS,Image:FakeImage,document:{getElementById(id){return nodes.get(id);}},
 });
 vm.runInContext(readFileSync(new URL('../web/screen.js',import.meta.url),'utf8'),context);
@@ -49,3 +51,23 @@ assert.equal(nodes.get('program').dataset.active,'false');
 assert.equal(nodes.get('program-image').hidden,true);
 assert.equal(nodes.get('signal').textContent,'Sin señal');
 console.log('Browser state: fast switch, role isolation, Studio off and offline clear passed.');
+
+function runTimer(ms){
+  const match=[...timers].find(([,v])=>v.ms===ms);
+  assert.ok(match, 'expected timer '+ms);
+  timers.delete(match[0]);match[1].f();
+}
+runTimer(700);
+const reconnect=FakeWS.current;
+assert.notEqual(reconnect,live);
+assert.equal(reconnect.url,live.url);
+reconnect.fire('message',{data:JSON.stringify({studio:true, program:'Old Cam',producer_ok:false})});
+assert.equal(nodes.get('program').dataset.active,'false','A live WebSocket cannot mark an old OBS scene live');
+reconnect.fire('message',{data:JSON.stringify({studio:false,program:'Current Cam',producer_ok:true})});
+assert.equal(nodes.get('program-name').textContent,'Current Cam');
+runTimer(3200);
+assert.equal(reconnect.closed,true);
+assert.equal(nodes.get('program').dataset.active,'false');
+runTimer(700);
+assert.notEqual(FakeWS.current,reconnect,'a stuck TCP close cannot prevent reconnect');
+assert.equal(FakeWS.current.url,live.url,'reconnect needs no new QR');

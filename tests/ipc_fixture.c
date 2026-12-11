@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../obs/tally-ipc.h"
+#include "../obs/tally-conflict.h"
 
 static HANDLE stopped;
 static void stop_service(void *unused){(void)unused;SetEvent(stopped);}
@@ -20,6 +21,15 @@ static SOCKET listener(uint16_t port,uint16_t *started){
     *started=ntohs(b.sin_port);return s;
 }
 int main(int argc,char **argv){
+    if(argc==2&&strcmp(argv[1],"choices")==0){
+        if(tally_conflict_decide(true,TALLY_REUSE)!=TALLY_REUSE)return 20;
+        if(tally_conflict_decide(false,TALLY_REUSE)!=TALLY_CANCEL)return 21;
+        if(tally_conflict_decide(true,TALLY_ALTERNATE)!=TALLY_ALTERNATE)return 22;
+        if(tally_conflict_decide(false,TALLY_ALTERNATE)!=TALLY_ALTERNATE)return 23;
+        if(tally_conflict_decide(true,TALLY_CANCEL)!=TALLY_CANCEL)return 24;
+        if(tally_conflict_decide(false,TALLY_CANCEL)!=TALLY_CANCEL)return 25;
+        puts("Port conflict unit: verified reuse, unrelated port protected, alternate and cancel.");return 0;
+    }
     WSADATA w;if(WSAStartup(MAKEWORD(2,2),&w)!=0)return 1;
     if(argc>=2&&(strcmp(argv[1],"host")==0||strcmp(argv[1],"legacy")==0)){
         uint16_t p=0;SOCKET s=listener(0,&p);if(s==INVALID_SOCKET)return 2;

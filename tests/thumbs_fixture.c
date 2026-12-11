@@ -56,7 +56,12 @@ int main(int argc,char **argv){
   if(getchar()!=EOF){fixture_step(v,p);if(getchar()!=EOF){fixture_step(v,NULL);(void)getchar();}}
   clear_capture();obs_remove_tick_callback(capture_tick,NULL);
   if(grab.source){obs_enter_graphics();clear_grab();obs_leave_graphics();}
-  DeleteCriticalSection(&capture_mutex);tally_stop();
+  running=true; /* service above was started through the actual Rust module */
+  events(OBS_FRONTEND_EVENT_EXIT,NULL);
+  const bool stopped=closed&&tally_health()==0&&tally_bound_port()==0;
+  DeleteCriticalSection(&capture_mutex);
+  if(!stopped)return 6;
+  puts("Verified OBS exit callback cleared the actual Tally worker and listening port.");
   obs_scene_release(p);obs_scene_release(v);obs_source_release(red);obs_source_release(green);obs_shutdown();
   return 0;
 }

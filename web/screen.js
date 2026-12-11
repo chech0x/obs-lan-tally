@@ -1,7 +1,7 @@
 "use strict";
 const presented=location.hash.slice(1), signal=document.getElementById("signal"); let key=presented; try { if (presented) {sessionStorage.setItem("tally-key",presented);} else {key=sessionStorage.getItem("tally-key")||"";} } catch {}
 if(key)history.replaceState(null,"",location.pathname+location.search);
-let timer,retry,ws;
+let timer,retry,ws,delay=700;
 function card(name,label,active){document.getElementById(name).dataset.active=String(active);document.getElementById(name+"-name").textContent=label;}
 const imageState=new Map();
 function thumbnail(role,revision){
@@ -26,23 +26,34 @@ function thumbnail(role,revision){
 }
 
 function offline(text){clearTimeout(timer);signal.textContent=text;card("program","Sin señal",false);card("preview","Sin señal",false);thumbnail("program",null);thumbnail("preview",null);}
+function lost(current){
+  if(ws!==current)return;
+  ws=null;offline("Sin señal");clearTimeout(retry);
+  try{current.close();}catch{}
+  retry=setTimeout(connect,delay);delay=Math.min(delay*2,5000);
+}
+function heartbeat(current){
+  clearTimeout(timer);timer=setTimeout(()=>lost(current),3200);
+}
 function connect(){
   if(!/^[a-f0-9]{32}$/.test(key)){offline("Abre el QR de OBS");return;}
   const current=new WebSocket("ws://"+location.host+"/tally?key="+key);
-  ws=current;
+  ws=current;heartbeat(current);
   current.addEventListener("message",ev=>{
     if(ws!==current)return;
     let s;
     try{s=JSON.parse(ev.data);}catch{return;}
     if(!s||typeof s.studio!=="boolean")return;
-    clearTimeout(timer);timer=setTimeout(()=>{if(ws===current){offline("Sin señal");current.close();}},3200);
+    delay=700;
+    if(s.producer_ok===false){offline("Sin señal de OBS");heartbeat(current);return;}
+    heartbeat(current);
     signal.textContent=s.program?"Conectado":"Sin escena activa";
     card("program",s.program||"Sin escena activa",Boolean(s.program));
     card("preview",s.studio?(s.preview||"Sin escena en Preview"):"Modo estudio desactivado",Boolean(s.studio&&s.preview));
     thumbnail("program",s.program?s.program_image:null);
     thumbnail("preview",s.studio&&s.preview?s.preview_image:null);
   });
-  current.addEventListener("close",()=>{if(ws!==current)return;offline("Sin señal");clearTimeout(retry);retry=setTimeout(connect,700);});
-  current.addEventListener("error",()=>{if(ws===current)offline("Sin señal");});
+  current.addEventListener("close",()=>lost(current));
+  current.addEventListener("error",()=>lost(current));
 }
 connect();
