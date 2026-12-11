@@ -21,17 +21,17 @@ Ve a [GitHub Releases](https://github.com/chech0x/obs-lan-tally/releases), toma 
 
 ### Windows x64
 
-1. Abre el ZIP y copia **la carpeta completa** `obs-tally-lan` a `%ProgramData%\obs-studio\plugins`. No copies la DLL suelta a `Program Files`.
-2. Comprueba que la DLL quede en `%ProgramData%\obs-studio\plugins\obs-tally-lan\bin\64bit\obs-tally-lan.dll`.
-3. Abre OBS. Si Windows pregunta por el acceso a la red, habilita **solo redes privadas**.
+1. En el Explorador, pega `%ProgramData%\obs-studio\plugins` en la barra de direcciones. Si la carpeta `plugins` no existe, créala dentro de `obs-studio`.
+2. Extrae ahí la carpeta `obs-tally-lan` del ZIP. El paquete ya trae la DLL en `bin\64bit`; no tienes que moverla.
+3. Abre OBS y busca **Herramientas → OBS Tally LAN**. Si Windows pide acceso a la red, permite **solo redes privadas**.
 
 ### Mac Apple Silicon
 
-En ** → Acerca de esta Mac**, debe aparecer **Chip Apple**. Abre el PKG **ARM64** e instala el plugin para tu usuario. Usa OBS ARM64 de forma nativa.
+En **menú Apple → Acerca de esta Mac**, debe aparecer **Chip Apple**. Abre el PKG **ARM64** e instala el plugin para tu usuario. Usa OBS ARM64 de forma nativa.
 
 ### Mac Intel
 
-En ** → Acerca de esta Mac**, debe aparecer un **procesador Intel**. Abre el PKG **x86_64** e instala el plugin para tu usuario.
+En **menú Apple → Acerca de esta Mac**, debe aparecer un **procesador Intel**. Abre el PKG **x86_64** e instala el plugin para tu usuario.
 
 En ambos Mac, el paquete instala el plugin en `~/Library/Application Support/obs-studio/plugins/`. El binario tiene firma ad hoc y el instalador no está notarizado. Si macOS lo bloquea, verifica la procedencia y el SHA-256. Usa solo la excepción individual de **Configuración del Sistema → Privacidad y seguridad**, si aparece. No desactives Gatekeeper. Si OBS solicita acceso a la red local, permítelo para el Tally.
 
