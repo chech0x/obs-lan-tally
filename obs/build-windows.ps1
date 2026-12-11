@@ -47,10 +47,10 @@ try{
     if($LASTEXITCODE -ne 0){throw "Unable to build $dll.lib"}
   }
   $native=Join-Path $root 'target\release\obs_tally_lan.lib'
-  & cl.exe /nologo /std:c11 /utf-8 /MD /O2 /LD "/I$sdk" "/I$front" "/I$PSScriptRoot" (Join-Path $root 'obs\plugin.c') obs.lib obs-frontend-api.lib $native user32.lib gdi32.lib ws2_32.lib advapi32.lib iphlpapi.lib bcrypt.lib userenv.lib ntdll.lib kernel32.lib winmm.lib ole32.lib /link /OUT:obs-tally-lan.dll
+  & cl.exe /nologo /std:c11 /utf-8 /MD /O2 /LD "/I$sdk" "/I$front" "/I$PSScriptRoot" (Join-Path $root 'obs\plugin.c') (Join-Path $root 'obs\tally-ipc.c') obs.lib obs-frontend-api.lib $native user32.lib gdi32.lib ws2_32.lib advapi32.lib iphlpapi.lib bcrypt.lib userenv.lib ntdll.lib kernel32.lib winmm.lib ole32.lib /link /OUT:obs-tally-lan.dll
   if($LASTEXITCODE -ne 0){throw 'OBS Tally plugin compile failed'}
   if($TestThumbnails){
-    & cl.exe /nologo /std:c11 /utf-8 /MD /O2 "/I$sdk" "/I$front" "/I$PSScriptRoot" (Join-Path $root 'tests\thumbs_fixture.c') obs.lib obs-frontend-api.lib $native user32.lib gdi32.lib ws2_32.lib advapi32.lib iphlpapi.lib bcrypt.lib userenv.lib ntdll.lib kernel32.lib winmm.lib ole32.lib /link /OUT:thumbs-fixture.exe
+    & cl.exe /nologo /std:c11 /utf-8 /MD /O2 "/I$sdk" "/I$front" "/I$PSScriptRoot" (Join-Path $root 'tests\thumbs_fixture.c') (Join-Path $root 'obs\tally-ipc.c') obs.lib obs-frontend-api.lib $native user32.lib gdi32.lib ws2_32.lib advapi32.lib iphlpapi.lib bcrypt.lib userenv.lib ntdll.lib kernel32.lib winmm.lib ole32.lib /link /OUT:thumbs-fixture.exe
     if($LASTEXITCODE -ne 0){throw 'OBS Tally synthetic smoke fixture compile failed'}
   }
 }finally{Pop-Location}

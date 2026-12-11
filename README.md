@@ -28,4 +28,6 @@ El QR abre `.local` por defecto. Si tu red no resuelve mDNS, pulsa **Mostrar QR 
 
 Prueba nativa de miniaturas con dos escenas sintéticas, instalada en el mismo directorio que OBS, sin tocar el perfil: `powershell -ExecutionPolicy RemoteSigned -File .\obs\check-thumbnails.ps1`. Requiere FFmpeg y Python en PATH. La prueba lógica de pantalla: `node tests/screen.mjs`.
 
-Si 8773 está ocupado al iniciar, el panel pregunta si quieres usar un puerto LAN libre. Responder No no detiene nada: para reutilizar 8773, detén tú el Tally anterior desde su propio panel y reintenta. Responder Sí conserva el proceso anterior y el nuevo QR (mDNS e IP) refleja el puerto recién asignado.
+Si 8773 está ocupado y el ocupante se identifica como otra instancia compatible de Tally de tu misma sesión de Windows, el panel ofrece **Sí** (detener solo ese servicio y reutilizar 8773), **No** (mantenerlo y usar otro puerto) y **Cancelar** (no cambiar nada). No se cierra OBS. Si el ocupante no se reconoce, incluida una versión antigua del Tally, solo permite otro puerto o cancelar. El control viaja por una tubería privada local; no existe un endpoint HTTP de apagado. El QR mDNS y el enlace IP muestran el puerto realmente utilizado.
+
+Prueba del control local entre procesos de laboratorio: powershell -ExecutionPolicy RemoteSigned -File .\tests\check-ipc.ps1.

@@ -240,3 +240,15 @@ pub unsafe extern "C" fn tally_qr(mdns:bool,out:*mut u8,capacity:usize)->usize{
     for y in 0..width{for x in 0..width{unsafe{out.add(y*width+x).write(u8::from(code[(x,y)]==qrcode::Color::Dark));}}}
     width
 }
+
+#[no_mangle]
+pub extern "C" fn tally_preferred_ipv4() -> u32 {
+    if std::env::var_os("OBS_TALLY_LOOPBACK_TEST").is_some() {
+        return u32::from(Ipv4Addr::LOCALHOST);
+    }
+    preferred_ip().map(u32::from).unwrap_or_default()
+}
+#[no_mangle]
+pub extern "C" fn tally_bound_port() -> u16 {
+    PANEL.lock().ok().and_then(|s|s.as_ref().map(|s|s.address.port())).unwrap_or_default()
+}
