@@ -84,8 +84,17 @@ pub struct Server {
 }
 impl Server {
     pub fn start(ip:Ipv4Addr,port:u16,advertise:bool)->std::io::Result<Self>{
+        Self::start_policy(ip,port,advertise,false)
+    }
+    pub fn start_policy(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool)->std::io::Result<Self>{
         if !allows_address(ip){return Err(std::io::Error::other("Select a LAN interface"))}
-        let listener=TcpListener::bind(SocketAddrV4::new(ip,port))?;
+        let listener=match TcpListener::bind(SocketAddrV4::new(ip,prefer)){
+            Ok(listener)=>listener,
+            Err(error) if allow_alternate&&error.kind()==std::io::ErrorKind::AddrInUse=>{
+                TcpListener::bind(SocketAddrV4::new(ip,0))?
+            }
+            Err(error)=>return Err(error),
+        };
         listener.set_nonblocking(true)?;
         let std::net::SocketAddr::V4(address)=listener.local_addr()? else{unreachable!()};
         let key=random_key()?;
@@ -166,12 +175,19 @@ pub fn preferred_ip()->Option<Ipv4Addr>{
 }
 static PANEL:Mutex<Option<Server>>=Mutex::new(None);
 #[no_mangle]
-pub extern "C" fn tally_start()->i32{
+pub extern "C" fn tally_start()->i32{start_panel(false)}
+#[no_mangle]
+pub extern "C" fn tally_start_alternate()->i32{start_panel(true)}
+fn start_panel(alternate:bool)->i32{
     let Ok(mut live)=PANEL.lock() else{return -2};
     if live.is_some(){return 1}
     let test=std::env::var_os("OBS_TALLY_LOOPBACK_TEST").is_some();
     let Some(ip)=(if test{Some(Ipv4Addr::LOCALHOST)}else{preferred_ip()}) else{return -1};
-    let Ok(server)=Server::start(ip,8773,!test) else{return -2};
+    let server=match Server::start_policy(ip,8773,!test,alternate){
+        Ok(server)=>server,
+        Err(error) if error.kind()==std::io::ErrorKind::AddrInUse=>return -3,
+        Err(_)=>return -2,
+    };
     *live=Some(server);0
 }
 #[no_mangle]

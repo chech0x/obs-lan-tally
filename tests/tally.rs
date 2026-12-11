@@ -116,7 +116,9 @@ fn jpeg_is_bounded_rgba_and_valid_container(){
 fn native_mdns_peer_advertises_the_qr_host_not_service_name(){
     use mdns_sd::{ServiceDaemon,ServiceEvent};
     let ip=obs_tally_lan::preferred_ip().expect("private LAN required");
-    let server=Server::start(ip,0,true).unwrap();
+    let held=Server::start(ip,0,false).unwrap();
+    let server=Server::start_policy(ip,held.address.port(),true,true).unwrap();
+    assert_ne!(server.address.port(),held.address.port());
     let host=server.hostname.as_ref().expect("registration required");
     assert!(server.link(true).starts_with(&format!("http://{host}:")));
     let browse=ServiceDaemon::new().unwrap();
@@ -134,4 +136,20 @@ fn native_mdns_peer_advertises_the_qr_host_not_service_name(){
     if let Ok(done)=browse.shutdown(){let _=done.recv_timeout(Duration::from_millis(300));}
     assert!(found,"DNS-SD peer did not see the intended hostname");
     println!("mDNS peer resolved the QR hostname/address and HTTP port");
+}
+
+#[test]
+fn alternate_port_is_opt_in_and_does_not_close_current_tally(){
+    use std::net::TcpStream;
+    let existing=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+    let occupied=existing.address.port();
+    let err=Server::start_policy(Ipv4Addr::LOCALHOST,occupied,false,false).err().unwrap();
+    assert_eq!(err.kind(),std::io::ErrorKind::AddrInUse);
+    let alternate=Server::start_policy(Ipv4Addr::LOCALHOST,occupied,false,true).unwrap();
+    assert_ne!(alternate.address.port(),occupied);
+    assert!(alternate.link(false).contains(&format!(":{}",alternate.address.port())));
+    assert!(TcpStream::connect(existing.address).is_ok());
+    assert!(TcpStream::connect(alternate.address).is_ok());
+    drop(alternate);
+    assert!(TcpStream::connect(existing.address).is_ok());
 }

@@ -11,6 +11,7 @@
 OBS_DECLARE_MODULE();
 
 extern int tally_start(void);
+extern int tally_start_alternate(void);
 extern void tally_stop(void);
 extern void tally_publish(const char *program,const char *preview,bool studio,uint64_t *revisions);
 extern void tally_pixels(uint8_t role,uint64_t revision,const uint8_t *data,size_t stride,uint16_t w,uint16_t h);
@@ -146,8 +147,20 @@ static void show_stopped(const wchar_t *reason){
 }
 static void toggle(void){
   if(running){running=false;clear_capture();tally_stop();show_stopped(L"Detenido");return;}
-  const int result=tally_start();
-  if(result<0){show_stopped(result==-1?L"No se encontr\u00f3 una direcci\u00f3n LAN.":L"No se pudo abrir el puerto 8773.");return;}
+  int result=tally_start();
+  if(result==-3){
+    const int choice=MessageBoxW(panel,
+      L"El puerto 8773 est\u00e1 ocupado.\n\n"
+      L"S\u00ed: iniciar este Tally en otro puerto sin detener nada.\n"
+      L"No: dejar todo como est\u00e1. Para reutilizar 8773, det\u00e9n el otro Tally desde su propio panel y reintenta.",
+      L"OBS Tally LAN: puerto ocupado",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);
+    if(choice!=IDYES){
+      show_stopped(L"Puerto 8773 ocupado; no se detuvo ning\u00fan proceso.");
+      return;
+    }
+    result=tally_start_alternate();
+  }
+  if(result<0){show_stopped(result==-1?L"No se encontr\u00f3 una direcci\u00f3n LAN.":L"No se pudo abrir el puerto de Tally.");return;}
   running=true;
   snapshot();
   if(tally_url(false,ip,sizeof ip))set_utf8(ip_text,ip);

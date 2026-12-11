@@ -27,3 +27,5 @@ Cuando cambia Program o Preview, el teléfono primero actualiza el nombre y la s
 El QR abre `.local` por defecto. Si tu red no resuelve mDNS, pulsa **Mostrar QR por IP** o **Copiar enlace IP**. El panel usa la misma paleta del panel de radio.
 
 Prueba nativa de miniaturas con dos escenas sintéticas, instalada en el mismo directorio que OBS, sin tocar el perfil: `powershell -ExecutionPolicy RemoteSigned -File .\obs\check-thumbnails.ps1`. Requiere FFmpeg y Python en PATH. La prueba lógica de pantalla: `node tests/screen.mjs`.
+
+Si 8773 está ocupado al iniciar, el panel pregunta si quieres usar un puerto LAN libre. Responder No no detiene nada: para reutilizar 8773, detén tú el Tally anterior desde su propio panel y reintenta. Responder Sí conserva el proceso anterior y el nuevo QR (mDNS e IP) refleja el puerto recién asignado.
