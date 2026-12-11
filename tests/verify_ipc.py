@@ -1,6 +1,7 @@
 import socket, subprocess, sys, time
 from pathlib import Path
 exe=str(Path(sys.argv[1]).resolve())
+subprocess.run([exe,"choices"],check=True,timeout=3)
 def fixture(mode):
     p=subprocess.Popen([exe, mode],text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     s=p.stdout.readline().split()

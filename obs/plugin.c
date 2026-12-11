@@ -8,6 +8,7 @@
 #include <obs-frontend-api.h>
 #include <graphics/vec4.h>
 #include "tally-ipc.h"
+#include "tally-conflict.h"
 
 OBS_DECLARE_MODULE();
 
@@ -16,6 +17,8 @@ extern int tally_start_alternate(void);
 extern uint32_t tally_preferred_ipv4(void);
 extern uint16_t tally_bound_port(void);
 extern void tally_stop(void);
+extern int tally_health(void);
+extern bool tally_recovery_pending(void);
 extern void tally_publish(const char *program,const char *preview,bool studio,uint64_t *revisions);
 extern void tally_pixels(uint8_t role,uint64_t revision,const uint8_t *data,size_t stride,uint16_t w,uint16_t h);
 extern size_t tally_url(bool mdns,uint8_t *out,size_t capacity);
@@ -23,7 +26,7 @@ extern size_t tally_qr(bool prefer_mdns,uint8_t *out,size_t capacity);
 static HWND panel, message, ip_text, mdns_text, control, copy_button;
 static HINSTANCE owner_hinstance;
 static const wchar_t CLASS_NAME[]=L"OBS_TALLY_LAN_TOOL_PANEL";
-static bool running=false, closed=false;
+static bool running=false, closed=false, watchdog_warning=false;
 static uint8_t qr[4096], ip[150], mdns[150];
 static size_t side;
 static enum {BTN_TOGGLE=100,BTN_COPY=101,BTN_MDNS=102,BTN_QR=103,BTN_PIN=104} btns;
@@ -33,7 +36,7 @@ static HWND copy_mdns,qr_toggle,pin;
 static bool fallback_qr;
 static struct tally_ipc *listener_ipc;
 static volatile LONG peer_stop_requested;
-enum {TALLY_REBIND=17, WM_TALLY_PEER_STOP=WM_APP+0x472};
+enum {TALLY_REBIND=17, TALLY_HEALTH_TIMER=18, WM_TALLY_PEER_STOP=WM_APP+0x472};
 static unsigned retries;
 
 /* Stage a tiny scene render over successive libOBS video ticks. Only CPU copying
@@ -152,14 +155,36 @@ static void show_stopped(const wchar_t *reason){
   EnableWindow(copy_button,FALSE);
   InvalidateRect(panel,NULL,TRUE);
 }
-static void stop_running(const wchar_t *reason){
+static void clear_running(const wchar_t *reason,bool failed){
   if(!running)return;
+  const unsigned short port=tally_bound_port();
   running=false;
+  watchdog_warning=false;
+  if(panel)KillTimer(panel,TALLY_HEALTH_TIMER);
   struct tally_ipc *ipc=listener_ipc;listener_ipc=NULL;
   tally_ipc_close(ipc);
   InterlockedExchange(&peer_stop_requested,0);
-  clear_capture();tally_stop();
+  clear_capture();
+  if(failed)blog(LOG_WARNING,"OBS Tally LAN: HTTP worker exited unexpectedly; explicit restart required");
+  else {tally_stop();blog(LOG_INFO,"OBS Tally LAN: stopped (port=%u)",(unsigned)port);}
   if(panel)show_stopped(reason);
+}
+static void stop_running(const wchar_t *reason){clear_running(reason,false);}
+static void check_health(void){
+  if(!running)return;
+  const int health=tally_health();
+  if(health<=0){clear_running(L"Se detuvo el servicio. Pulsa Iniciar Tally para volver a abrirlo.",true);return;}
+  if(health==2&&!watchdog_warning){
+    watchdog_warning=true;
+    blog(LOG_WARNING,"OBS Tally LAN: transport stalled, retaining address and waiting for safe recovery");
+    SetWindowTextW(message,L"Recuperando la conexi\u00f3n sin cambiar el enlace...");
+  }
+  if(tally_recovery_pending()){
+    watchdog_warning=false;
+    blog(LOG_INFO,"OBS Tally LAN: transport recovered at the same port");
+    SetWindowTextW(message,L"En l\u00ednea. Escanea desde la misma Wi-Fi.");
+  }
+  snapshot(); /* sample actual Program/Preview even if an OBS event was missed */
 }
 static void remote_stop(void *p){
   HWND hwnd=(HWND)p;
@@ -168,7 +193,11 @@ static void remote_stop(void *p){
 }
 static void ready_panel(void){
   running=true;
-  listener_ipc=tally_ipc_open(tally_bound_port(),remote_stop,panel);
+  check_health();if(!running)return;
+  const uint16_t port=tally_bound_port();
+  listener_ipc=tally_ipc_open(port,remote_stop,panel);
+  blog(LOG_INFO,"OBS Tally LAN: listening (port=%u)",(unsigned)port);
+  SetTimer(panel,TALLY_HEALTH_TIMER,500,NULL);
   snapshot();
   if(tally_url(false,ip,sizeof ip))set_utf8(ip_text,ip);
   if(tally_url(true,mdns,sizeof mdns))set_utf8(mdns_text,mdns);
@@ -183,9 +212,11 @@ static void ready_panel(void){
   InvalidateRect(panel,NULL,TRUE);
 }
 static void toggle(void){
+  check_health();
   if(running){stop_running(L"Detenido");return;}
   int result=tally_start();
   if(result==-3){
+    blog(LOG_INFO,"OBS Tally LAN: preferred port occupied (port=8773)");
     const uint32_t ip_addr=tally_preferred_ipv4();
     struct tally_peer old_peer={0};
     bool verified=ip_addr&&tally_ipc_probe(ip_addr,8773,&old_peer);
@@ -196,7 +227,9 @@ static void toggle(void){
         L"No: dejarlo activo e iniciar este Tally en un puerto libre.\\n"
         L"Cancelar: no cambiar nada.",
         L"OBS Tally LAN: otro Tally activo",MB_YESNOCANCEL|MB_ICONQUESTION|MB_DEFBUTTON3);
-      if(choice==IDYES){
+      const enum tally_conflict action=tally_conflict_decide(verified,
+          choice==IDYES?TALLY_REUSE:choice==IDNO?TALLY_ALTERNATE:TALLY_CANCEL);
+      if(action==TALLY_REUSE){
         if(!tally_ipc_request_stop(ip_addr,8773,&old_peer)){
           show_stopped(L"No pude confirmar el Tally anterior. No se detuvo nada; reintenta.");
           return;
@@ -210,18 +243,19 @@ static void toggle(void){
         }
         return;
       }
-      if(choice!=IDNO){show_stopped(L"No se cambi\u00f3 nada.");return;}
+      if(action==TALLY_CANCEL){show_stopped(L"No se cambi\u00f3 nada.");return;}
       result=tally_start_alternate();
     }else{
       const int choice=MessageBoxW(panel,
         L"El puerto 8773 est\u00e1 ocupado por un proceso no identificado como Tally.\\n\\n"
         L"\u00bfQuieres iniciar en otro puerto sin detenerlo?",
         L"OBS Tally LAN: puerto ocupado",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2);
-      if(choice!=IDYES){show_stopped(L"Puerto 8773 ocupado. No se detuvo nada.");return;}
+      if(tally_conflict_decide(verified,choice==IDYES?TALLY_ALTERNATE:TALLY_CANCEL)!=TALLY_ALTERNATE){show_stopped(L"Puerto 8773 ocupado. No se detuvo nada.");return;}
       result=tally_start_alternate();
     }
   }
   if(result<0){
+    blog(LOG_WARNING,"OBS Tally LAN: start failed (code=%d)",result);
     show_stopped(result==-1?L"No se encontr\u00f3 una direcci\u00f3n LAN.":L"No se pudo abrir el puerto de Tally.");return;
   }
   ready_panel();
@@ -242,6 +276,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         stop_running(L"Detenido a solicitud de tu otro Tally.");
       return 0;
     case WM_TIMER:
+      if(wp==TALLY_HEALTH_TIMER){check_health();return 0;}
       if(wp==TALLY_REBIND){
         int result=tally_start();
         if(result>=0||result!=-3||++retries>=20){
@@ -328,6 +363,7 @@ static void open_panel(void *ctx){
         SendMessageW(pin,BM_SETCHECK,BST_CHECKED,0);
         EnableWindow(copy_button,FALSE);EnableWindow(copy_mdns,FALSE);EnableWindow(qr_toggle,FALSE);
     }
+    check_health();
     ShowWindow(panel,SW_SHOWNORMAL);
     SetForegroundWindow(panel);
 }
@@ -336,7 +372,7 @@ static void events(enum obs_frontend_event event,void *private_data){
     switch(event){
       case OBS_FRONTEND_EVENT_EXIT:
         closed=true;
-        if(panel)KillTimer(panel,TALLY_REBIND); if(running)stop_running(L"Detenido");
+        if(panel)KillTimer(panel,TALLY_REBIND); if(running)stop_running(L"Detenido");else tally_stop();
         if(panel){DestroyWindow(panel);panel=NULL;}
         break;
       case OBS_FRONTEND_EVENT_SCENE_CHANGED:
@@ -366,7 +402,7 @@ void obs_module_unload(void){
     clear_capture();
     if(grab.source){obs_enter_graphics();clear_grab();obs_leave_graphics();}
     closed=true;
-    if(panel)KillTimer(panel,TALLY_REBIND); if(running)stop_running(L"Detenido");
+    if(panel)KillTimer(panel,TALLY_REBIND); if(running)stop_running(L"Detenido");else tally_stop();
     if(panel){DestroyWindow(panel);panel=NULL;}
     DeleteCriticalSection(&capture_mutex);
     UnregisterClassW(CLASS_NAME,owner_hinstance);

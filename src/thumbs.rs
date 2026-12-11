@@ -12,7 +12,7 @@ impl Role{
 }
 #[derive(Default)]
 pub struct Thumbnails{
-    scene:Snapshot, revisions:[u64;2], images:[Option<Arc<[u8]>>;2]
+    scene:Snapshot, revisions:[u64;2], images:[Option<Arc<[u8]>>;2], recapture:bool
 }
 #[derive(Clone,Default,Serialize)]
 pub(crate) struct View{
@@ -21,13 +21,19 @@ pub(crate) struct View{
 }
 impl Thumbnails{
     pub fn set(&mut self,scene:Snapshot)->(u64,u64){
-        let changed=[self.scene.program!=scene.program,self.scene.preview!=scene.preview||self.scene.studio!=scene.studio];
+        let changed=[self.recapture||self.scene.program!=scene.program,self.recapture||self.scene.preview!=scene.preview||self.scene.studio!=scene.studio];
+        self.recapture=false;
         let mut result=[0;2];
         for (i,changed) in changed.into_iter().enumerate(){if changed{
             let next=SEQUENCE.fetch_add(1,Ordering::Relaxed);
             self.revisions[i]=next;self.images[i]=None;result[i]=next;
         }}
         self.scene=scene;(result[0],result[1])
+    }
+    pub(crate) fn invalidate(&mut self){
+        self.images=[None,None];
+        self.revisions=[0,0];
+        self.recapture=true;
     }
     pub fn accepts(&self,role:Role,revision:u64)->bool{
         let i=role.index();

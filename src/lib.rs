@@ -1,8 +1,10 @@
-use axum::{extract::{State,Path,ws::{WebSocketUpgrade,WebSocket,Message}},http::{header,HeaderMap,StatusCode,Uri},response::{IntoResponse,Response},routing::get,Router};
 use serde::Serialize;
 use std::{ffi::{CStr,c_char},net::{Ipv4Addr,SocketAddrV4,TcpListener,UdpSocket},sync::{Arc,Mutex},thread,time::Duration};
-use tokio::sync::{oneshot,watch};
+use tokio::sync::watch;
 mod thumbs;
+mod http_transport;
+mod watchdog;
+use http_transport::{Project,CLIENT_LIMIT};
 pub use thumbs::{Role,Thumbnails,encode_jpeg};
 use thumbs::View;
 
@@ -16,6 +18,9 @@ impl Snapshot {
 }
 pub fn key_valid(query:&str,key:&str)->bool{
     let Some(val)=query.strip_prefix("key=") else{return false};
+    exact_token(val,key)
+}
+pub(crate) fn exact_token(val:&str,key:&str)->bool{
     val.len()==key.len() && val.bytes().zip(key.bytes()).fold(0,|acc,(a,b)|acc|(a^b))==0
 }
 pub fn allows_address(ip:Ipv4Addr)->bool{ip.is_private()||ip.is_loopback()||ip.is_link_local()}
@@ -24,69 +29,23 @@ fn random_key()->std::io::Result<String>{
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     Ok(bytes.iter().map(|b|format!("{b:02x}")).collect())
 }
-#[derive(Clone)]
-struct Project {
-    key:Arc<str>,host:Arc<str>,alt:Arc<str>, snapshots:watch::Receiver<View>, images:Arc<Mutex<Thumbnails>>,
-    clients:Arc<tokio::sync::Semaphore>,
-}
-fn asset(headers:HeaderMap, st:Project, ty:&'static str, body:&'static str)->Response {
-    if !host_ok(&headers,&st){return StatusCode::FORBIDDEN.into_response()}
-    ([
-        (header::CONTENT_TYPE,ty),(header::CACHE_CONTROL,"no-store"),
-        (header::REFERRER_POLICY,"no-referrer"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff"),
-        (header::CONTENT_SECURITY_POLICY,"default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src ws:; frame-ancestors 'none'"),
-    ],body).into_response()
-}
-fn host_ok(headers:&HeaderMap,st:&Project)->bool{
-    let h=headers.get(header::HOST).and_then(|v|v.to_str().ok());
-    h==Some(&st.host)||(!st.alt.is_empty()&&h==Some(&st.alt))
-}
-async fn ws(st:State<Project>,headers:HeaderMap,uri:Uri,upgrade:WebSocketUpgrade)->Response{
-    let st=st.0;
-    let host=headers.get(header::HOST).and_then(|v|v.to_str().ok()).unwrap_or_default();
-    if !host_ok(&headers,&st) || !key_valid(uri.query().unwrap_or_default(),&st.key)
-        || headers.get(header::ORIGIN).and_then(|v|v.to_str().ok())!=Some(format!("http://{host}").as_str()){
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(lease)=st.clients.clone().try_acquire_owned() else{return StatusCode::SERVICE_UNAVAILABLE.into_response()};
-    upgrade.max_message_size(1024).max_frame_size(1024).on_upgrade(move |socket|async move{
-        let _lease=lease; serve_socket(socket,st.snapshots).await
-    })
-}
-async fn serve_socket(mut socket:WebSocket,mut snapshots:watch::Receiver<View>){
-    let mut heartbeat=tokio::time::interval(Duration::from_secs(1));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop{
-        tokio::select!{
-            _=heartbeat.tick()=>{},
-            changed=snapshots.changed()=>{if changed.is_err(){break}},
-            incoming=socket.recv()=>{match incoming{
-                Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
-                _=>break, // Read-only: reject all app messages and close.
-            }},
-        }
-        let payload={serde_json::to_string(&*snapshots.borrow_and_update()).unwrap_or_default()};
-        if !matches!(tokio::time::timeout(Duration::from_secs(1),socket.send(Message::Text(payload.into()))).await,Ok(Ok(()))){break}
-    }
-}
 struct Pixels { role:Role,revision:u64,rgba:Vec<u8>,width:u16,height:u16 }
-async fn thumbnail(State(st):State<Project>,Path((name,revision)):Path<(String,u64)>,h:HeaderMap,uri:Uri)->Response{
-    if !host_ok(&h,&st)||!key_valid(uri.query().unwrap_or_default(),&st.key){return StatusCode::FORBIDDEN.into_response()}
-    let Some(role)=Role::parse(&name) else{return StatusCode::NOT_FOUND.into_response()};
-    let Some(bytes)=st.images.lock().ok().and_then(|s|s.bytes(role,revision)) else{return StatusCode::NOT_FOUND.into_response()};
-    ([(header::CONTENT_TYPE,"image/jpeg"),(header::CACHE_CONTROL,"private, no-store"),
-       (header::X_CONTENT_TYPE_OPTIONS,"nosniff"),(header::HeaderName::from_static("cross-origin-resource-policy"),"same-origin")],bytes.as_ref().to_vec()).into_response()
-}
 pub struct Server {
     pub address:SocketAddrV4,pub key:String,pub hostname:Option<String>,
-    tx:watch::Sender<View>, images:Arc<Mutex<Thumbnails>>, pixels:Option<std::sync::mpsc::SyncSender<Pixels>>, encoder:Option<thread::JoinHandle<()>>, stop:Option<oneshot::Sender<()>>, thread:Option<thread::JoinHandle<()>>,
+    tx:watch::Sender<View>, images:Arc<Mutex<Thumbnails>>, pixels:Option<std::sync::mpsc::SyncSender<Pixels>>, encoder:Option<thread::JoinHandle<()>>, stop:Option<std::sync::mpsc::Sender<()>>, thread:Option<thread::JoinHandle<()>>,
     mdns:Option<(mdns_sd::ServiceDaemon,String)>,
+    watchdog:Arc<watchdog::State>,
+    #[cfg(test)] recoveries:Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)] fail_probe:Arc<std::sync::atomic::AtomicBool>,
 }
 impl Server {
     pub fn start(ip:Ipv4Addr,port:u16,advertise:bool)->std::io::Result<Self>{
         Self::start_policy(ip,port,advertise,false)
     }
     pub fn start_policy(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool)->std::io::Result<Self>{
+        Self::start_native(ip,prefer,advertise,allow_alternate,false)
+    }
+    fn start_native(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool,use_producer:bool)->std::io::Result<Self>{
         if !allows_address(ip){return Err(std::io::Error::other("Select a LAN interface"))}
         let listener=match TcpListener::bind(SocketAddrV4::new(ip,prefer)){
             Ok(listener)=>listener,
@@ -123,23 +82,30 @@ impl Server {
                 if state.store(job.role,job.revision,bytes){updates.send_replace(state.view());}
             }
         })?;
-        let (stop,stopped)=oneshot::channel();
+        let (stop,stopped)=std::sync::mpsc::channel();
+        let (_,stopping)=watch::channel(false);
+        let clients=Arc::new(tokio::sync::Semaphore::new(CLIENT_LIMIT as usize));
         let route=Project{
             key:key.clone().into(),host:address.to_string().into(),alt:hostname.as_ref().map(|h|format!("{h}:{}",address.port())).unwrap_or_default().into(), snapshots,
-            clients:Arc::new(tokio::sync::Semaphore::new(32)),images:images.clone()
+            clients,stopping,images:images.clone(),probe_key:random_key()?.into(),
+            local_address:std::net::IpAddr::V4(ip), use_producer,
         };
-        let runtime=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let worker=thread::Builder::new().name("obs-tally-lan".into()).spawn(move||runtime.block_on(async move{
-            let Ok(listener)=tokio::net::TcpListener::from_std(listener) else{return};
-            let router=Router::new()
-                .route("/",get(|State(s):State<Project>,h:HeaderMap|async{asset(h,s,"text/html; charset=utf-8",include_str!("../web/index.html"))}))
-                .route("/screen.css",get(|State(s):State<Project>,h:HeaderMap|async{asset(h,s,"text/css; charset=utf-8",include_str!("../web/screen.css"))}))
-                .route("/screen.js",get(|State(s):State<Project>,h:HeaderMap|async{asset(h,s,"text/javascript; charset=utf-8",include_str!("../web/screen.js"))}))
-                .route("/tally",get(ws)).route("/thumb/{role}/{revision}",get(thumbnail)).with_state(route);
-            tokio::select!{_=axum::serve(listener,router)=>{},_=stopped=>{}}
-        }))?;
-        Ok(Self{address,key,hostname,tx,images,pixels:Some(pixels),encoder:Some(encoder),stop:Some(stop),thread:Some(worker),mdns})
+        let watchdog=Arc::new(watchdog::State::default());
+        let supervisor=watchdog.clone();
+        let (refresh_images,refresh_tx)=(images.clone(),tx.clone());
+        let worker=thread::Builder::new().name("tally-watchdog".into()).spawn(move||
+            watchdog::supervise(listener,address.into(),route,supervisor,stopped,move||{
+                if let Ok(mut thumbs)=refresh_images.lock(){
+                    thumbs.invalidate();
+                    refresh_tx.send_replace(thumbs.view());
+                }
+            })
+        )?;
+        #[cfg(test)] let (recoveries,fail_probe)=(watchdog.recoveries.clone(),watchdog.fail_probe.clone());
+        Ok(Self{address,key,hostname,tx,images,pixels:Some(pixels),encoder:Some(encoder),stop:Some(stop),thread:Some(worker),mdns,watchdog,
+            #[cfg(test)] recoveries, #[cfg(test)] fail_probe})
     }
+    fn is_running(&self)->bool{self.thread.as_ref().is_some_and(|worker|!worker.is_finished())}
     pub fn set(&self,s:Snapshot)->(u64,u64){
         let Ok(mut state)=self.images.lock() else{return (0,0)};
         let changed=state.set(s);
@@ -158,11 +124,12 @@ impl Server {
 impl Drop for Server{
     fn drop(&mut self){
         if let Some(stop)=self.stop.take(){let _=stop.send(());}
+        let mdns_unregister=self.mdns.as_ref().and_then(|(daemon,name)|daemon.unregister(name).ok());
         if let Some(worker)=self.thread.take(){let _=worker.join();}
         self.pixels.take();
         if let Some(encoder)=self.encoder.take(){let _=encoder.join();}
-        if let Some((daemon,name))=self.mdns.take(){
-            if let Ok(result)=daemon.unregister(&name){let _=result.recv_timeout(Duration::from_millis(120));}
+        if let Some((daemon,_))=self.mdns.take(){
+            if let Some(result)=mdns_unregister{let _=result.recv_timeout(Duration::from_millis(120));}
             if let Ok(result)=daemon.shutdown(){let _=result.recv_timeout(Duration::from_millis(250));}
         }
     }
@@ -174,16 +141,35 @@ pub fn preferred_ip()->Option<Ipv4Addr>{
     match sock.local_addr().ok()?.ip(){std::net::IpAddr::V4(ip) if allows_address(ip)&&!ip.is_loopback()=>Some(ip),_=>None}
 }
 static PANEL:Mutex<Option<Server>>=Mutex::new(None);
+static HEARTBEAT_CLOCK:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
+static OBS_PULSE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+fn age_clock()->u64{HEARTBEAT_CLOCK.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64+1}
+fn tally_producer_pulse(){
+    OBS_PULSE.store(age_clock(),std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn producer_is_fresh()->bool{
+    let pulse=OBS_PULSE.load(std::sync::atomic::Ordering::Relaxed);
+    pulse!=0&&age_clock().saturating_sub(pulse)<3000
+}
+#[no_mangle]
+pub extern "C" fn tally_recovery_pending()->bool{
+    PANEL.lock().ok().and_then(|slot|slot.as_ref().map(|server|
+        server.watchdog.refresh.swap(false,std::sync::atomic::Ordering::AcqRel)
+    )).unwrap_or(false)
+}
 #[no_mangle]
 pub extern "C" fn tally_start()->i32{start_panel(false)}
 #[no_mangle]
 pub extern "C" fn tally_start_alternate()->i32{start_panel(true)}
 fn start_panel(alternate:bool)->i32{
-    let Ok(mut live)=PANEL.lock() else{return -2};
-    if live.is_some(){return 1}
     let test=std::env::var_os("OBS_TALLY_LOOPBACK_TEST").is_some();
     let Some(ip)=(if test{Some(Ipv4Addr::LOCALHOST)}else{preferred_ip()}) else{return -1};
-    let server=match Server::start_policy(ip,8773,!test,alternate){
+    start_panel_at(ip,8773,!test,alternate)
+}
+fn start_panel_at(ip:Ipv4Addr,port:u16,advertise:bool,alternate:bool)->i32{
+    let Ok(mut live)=PANEL.lock() else{return -2};
+    if live.as_ref().is_some_and(Server::is_running){return 1}
+    let server=match Server::start_native(ip,port,advertise,alternate,true){
         Ok(server)=>server,
         Err(error) if error.kind()==std::io::ErrorKind::AddrInUse=>return -3,
         Err(_)=>return -2,
@@ -192,10 +178,19 @@ fn start_panel(alternate:bool)->i32{
 }
 #[no_mangle]
 pub extern "C" fn tally_stop(){if let Ok(mut s)=PANEL.lock(){drop(s.take());}}
+/// 1 listening worker, 2 same-session recovery, 0 explicitly stopped, -1 failure.
+#[no_mangle]
+pub extern "C" fn tally_health()->i32{
+    match PANEL.lock(){
+        Ok(slot)=>match slot.as_ref(){None=>0,Some(server) if server.is_running()=>if server.watchdog.degraded.load(std::sync::atomic::Ordering::Acquire){2}else{1},Some(_)=>-1},
+        Err(_)=>-1,
+    }
+}
 /// # Safety
 /// Pointers are null or readable nul-terminated C strings, valid for this call.
 #[no_mangle]
 pub unsafe extern "C" fn tally_publish(program:*const c_char,preview:*const c_char,studio:bool,revisions:*mut u64){
+    tally_producer_pulse();
     unsafe fn str_from<'a>(p:*const c_char)->Option<std::borrow::Cow<'a,str>>{if p.is_null(){None}else{Some(unsafe{CStr::from_ptr(p)}.to_string_lossy())}}
     let a=unsafe{str_from(program)};let b=unsafe{str_from(preview)};
     let (p,v)=PANEL.lock().ok().and_then(|live|live.as_ref().map(|s|s.set(Snapshot::new(a.as_deref(),b.as_deref(),studio)))).unwrap_or((0,0));
@@ -220,7 +215,7 @@ pub unsafe extern "C" fn tally_pixels(role:u8,revision:u64,data:*const u8,stride
 pub unsafe extern "C" fn tally_url(mdns:bool,out:*mut u8,capacity:usize)->usize{
     if out.is_null(){return 0}
     let Ok(live)=PANEL.lock() else{return 0};
-    let Some(s)=live.as_ref() else{return 0};
+    let Some(s)=live.as_ref().filter(|s|s.is_running()) else{return 0};
     if mdns&&s.hostname.is_none(){return 0}
     let link=s.link(mdns);
     if link.len()>=capacity{return 0}
@@ -233,7 +228,7 @@ pub unsafe extern "C" fn tally_url(mdns:bool,out:*mut u8,capacity:usize)->usize{
 pub unsafe extern "C" fn tally_qr(mdns:bool,out:*mut u8,capacity:usize)->usize{
     if out.is_null(){return 0}
     let Ok(live)=PANEL.lock() else{return 0};
-    let Some(s)=live.as_ref() else{return 0};
+    let Some(s)=live.as_ref().filter(|s|s.is_running()) else{return 0};
     let Ok(code)=qrcode::QrCode::new(s.link(mdns)) else{return 0};
     let width=code.width();
     if width*width>capacity{return 0}
@@ -250,5 +245,184 @@ pub extern "C" fn tally_preferred_ipv4() -> u32 {
 }
 #[no_mangle]
 pub extern "C" fn tally_bound_port() -> u16 {
-    PANEL.lock().ok().and_then(|s|s.as_ref().map(|s|s.address.port())).unwrap_or_default()
+    PANEL.lock().ok().and_then(|s|s.as_ref().filter(|s|s.is_running()).map(|s|s.address.port())).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod worker_health_tests {
+    use super::*;
+    #[test]
+    fn dead_panel_worker_stays_failed_until_explicit_restart_and_rotates_key() {
+        let ip=Ipv4Addr::LOCALHOST;
+        assert_eq!(start_panel_at(ip,0,false,false),0);
+        assert_eq!(tally_health(),1);
+        let old_key={
+            let mut slot=PANEL.lock().unwrap();
+            let server=slot.as_mut().unwrap();
+            server.stop.take().unwrap().send(()).unwrap();
+            server.key.clone()
+        };
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        while tally_health()==1 && std::time::Instant::now()<deadline { thread::yield_now(); }
+        assert!(tally_health()<0);
+        assert!(tally_health()<0);
+        assert_eq!(tally_bound_port(),0);
+        let mut bytes=[0u8;256];
+        assert_eq!(unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())},0);
+        assert_eq!(unsafe{tally_qr(false,bytes.as_mut_ptr(),bytes.len())},0);
+        assert_eq!(start_panel_at(ip,0,false,false),0);
+        assert_eq!(tally_health(),1);
+        assert_ne!(PANEL.lock().unwrap().as_ref().unwrap().key,old_key);
+        tally_stop();
+        assert_eq!(tally_health(),0);
+
+        let existing=Server::start(ip,0,false).unwrap();
+        let busy=existing.address.port();
+        assert_eq!(start_panel_at(ip,busy,false,false),-3);
+        assert_eq!(tally_health(),0);
+        assert_eq!(start_panel_at(ip,busy,false,true),0);
+        let alternate=tally_bound_port();
+        assert_ne!(alternate,busy);
+        let size=unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())};
+        let link=std::str::from_utf8(&bytes[..size]).unwrap();
+        assert!(link.starts_with(&format!("http://127.0.0.1:{alternate}/#")));
+        let expected=qrcode::QrCode::new(link).unwrap();
+        let mut qr=[0u8;4096];
+        let side=unsafe{tally_qr(false,qr.as_mut_ptr(),qr.len())};
+        assert_eq!(side,expected.width());
+        for y in 0..side{for x in 0..side{assert_eq!(qr[y*side+x],u8::from(expected[(x,y)]==qrcode::Color::Dark));}}
+        assert!(std::net::TcpStream::connect(existing.address).is_ok());
+        tally_stop();
+        assert!(std::net::TcpStream::connect(existing.address).is_ok());
+    }
+}
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    #[tokio::test]
+    async fn owned_worker_recovers_with_same_link_and_unstale_current_snapshot() {
+        let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+        let link=server.link(false);
+        let port=server.address.port();
+        let (old,_)=server.set(Snapshot::new(Some("Camera"),None,false));
+        assert!(server.images.lock().unwrap().store(Role::Program,old,vec![1]));
+        let until=std::time::Instant::now()+Duration::from_secs(4);
+        while server.recoveries.load(std::sync::atomic::Ordering::Acquire)==0 && std::time::Instant::now()<until{
+            server.fail_probe.store(true,std::sync::atomic::Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.fail_probe.store(false,std::sync::atomic::Ordering::Release);
+        assert_eq!(server.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert_eq!(server.link(false),link);
+        assert_eq!(server.address.port(),port);
+        assert!(!server.images.lock().unwrap().accepts(Role::Program,old));
+        assert!(server.set(Snapshot::new(Some("Camera"),None,false)).0>old);
+        use futures_util::StreamExt;
+        let addr=server.address;
+        let mut req=format!("ws://{addr}/tally?key={}",server.key).into_client_request().unwrap();
+        req.headers_mut().insert("Origin",format!("http://{addr}").parse().unwrap());
+        let (mut peer,_)=tokio::time::timeout(Duration::from_secs(2),connect_async(req)).await.unwrap().unwrap();
+        let reply=tokio::time::timeout(Duration::from_secs(2),peer.next()).await.unwrap().unwrap().unwrap().into_text().unwrap();
+        assert!(reply.contains("\"program\":\"Camera\""));
+        drop(server);
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+    }
+    #[test]
+    fn idle_does_not_restart_worker_panic_does_and_manual_stop_cancels(){
+        let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+        let state=server.watchdog.clone();
+        let link=server.link(true);
+        let addr=server.address;
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),0);
+        state.crash_worker.store(true,std::sync::atomic::Ordering::Release);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while state.recoveries.load(std::sync::atomic::Ordering::Acquire)==0 && std::time::Instant::now()<until{
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert_eq!(server.link(true),link);
+        drop(server);
+        std::thread::sleep(Duration::from_millis(105));
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+    }
+
+    #[test]
+    fn watchdog_waits_instead_of_running_two_transports_when_worker_cannot_retire(){
+        let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+        let state=server.watchdog.clone();
+        let link=server.link(true);
+        state.hold_worker_exit.store(true,std::sync::atomic::Ordering::Release);
+        state.fail_probe.store(true,std::sync::atomic::Ordering::Release);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while !state.degraded.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now()<until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(900));
+        let was_degraded=state.degraded.load(std::sync::atomic::Ordering::Acquire);
+        let no_replacement=state.recoveries.load(std::sync::atomic::Ordering::Acquire)==0;
+        state.fail_probe.store(false,std::sync::atomic::Ordering::Release);
+        state.hold_worker_exit.store(false,std::sync::atomic::Ordering::Release);
+        assert!(was_degraded);
+        assert!(no_replacement);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while state.recoveries.load(std::sync::atomic::Ordering::Acquire)==0 && std::time::Instant::now()<until{
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert_eq!(server.link(true),link);
+        assert!(!state.degraded.load(std::sync::atomic::Ordering::Acquire));
+    }
+    #[test]
+    fn watchdog_does_not_displace_a_new_unrelated_listener_or_choose_another_port(){
+        let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+        let state=server.watchdog.clone();
+        let address=server.address;
+        let url=server.link(false);
+        state.fail_probe.store(true,std::sync::atomic::Ordering::Release);
+        let until=std::time::Instant::now()+Duration::from_secs(2);
+        let unrelated=loop{
+            if state.degraded.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(listener)=std::net::TcpListener::bind(address){break listener}
+            }
+            assert!(std::time::Instant::now()<until,"did not observe handoff");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        std::thread::sleep(Duration::from_millis(260));
+        assert!(state.degraded.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),0);
+        assert_eq!(server.link(false),url);
+        assert_eq!(unrelated.local_addr().unwrap(),std::net::SocketAddr::from(address));
+        drop(unrelated);
+        state.fail_probe.store(false,std::sync::atomic::Ordering::Release);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while state.recoveries.load(std::sync::atomic::Ordering::Acquire)==0 && std::time::Instant::now()<until{
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert_eq!(server.link(false),url);
+    }
+    #[test]
+    #[ignore="requires an authorized LAN multicast interface"]
+    fn watchdog_keeps_the_real_mdns_full_link_hash_port_and_alias(){
+        let ip=preferred_ip().expect("private LAN required");
+        let server=Server::start(ip,0,true).unwrap();
+        let state=server.watchdog.clone();
+        let alias=server.hostname.clone().expect("mDNS advertisement");
+        let local=server.link(true);
+        let original_ip=server.link(false);
+        assert!(local.starts_with(&format!("http://{alias}:")));
+        state.fail_probe.store(true,std::sync::atomic::Ordering::Release);
+        let until=std::time::Instant::now()+Duration::from_secs(3);
+        while state.recoveries.load(std::sync::atomic::Ordering::Acquire)==0 && std::time::Instant::now()<until{
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state.fail_probe.store(false,std::sync::atomic::Ordering::Release);
+        assert_eq!(state.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
+        assert!(server.link(true)==local);
+        assert!(server.link(false)==original_ip);
+    }
 }
