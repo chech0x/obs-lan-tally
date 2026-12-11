@@ -1,5 +1,10 @@
 # OBS LAN Tally
 
+![OBS LAN Tally: Program en rojo y Preview en verde](docs/images/tally-banner.png)
+
+<img src="docs/images/tally-icon.png" alt="Icono de OBS LAN Tally" width="80">
+
+
 Tally de solo lectura para operadores de cámaras. OBS entrega las escenas Program y Preview al plugin por su API nativa. El servidor Rust manda una captura inicial y cada cambio por WebSocket al teléfono, sin activar obs-websocket ni usar contraseñas de OBS. Program es rojo; Preview es verde. Si se pierde la conexión, la página quita las dos señales de color y muestra **Sin señal**. Al desactivar Modo estudio, Preview no conserva la última escena.
 
 ## Prueba en Windows
