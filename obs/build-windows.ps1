@@ -25,7 +25,7 @@ if(!(Test-Path (Join-Path $sdk 'obs.h')) -or !(Test-Path (Join-Path $front 'obs-
 }
 $obs=Join-Path $ObsRoot 'bin\64bit'
 if(!(Test-Path (Join-Path $obs 'obs-frontend-api.dll'))){throw 'Install OBS Studio 33.1.0-beta1 x64.'}
-$vs=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
+$vs=& (Join-Path $root 'obs\find-msvc.ps1')
 & $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation|Out-Null
 if(-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)){
   $tc=Join-Path $HOME 'obs-lan-interpreter\.toolchain'

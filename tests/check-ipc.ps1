@@ -3,7 +3,7 @@ $root=Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 $lab=Join-Path $root '.lab'
 New-Item -ItemType Directory -Force $lab|Out-Null
-$vs=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
+$vs=& (Join-Path $root 'obs\find-msvc.ps1')
 & $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 Push-Location $lab
 try{
