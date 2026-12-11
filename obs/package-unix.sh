@@ -37,7 +37,12 @@ linux_build() {
     readelf -h "$binary" | grep -F 'Advanced Micro Devices X86-64'
     if ldd "$binary" | tee "$work/deps.txt" | grep 'not found'; then return 3; fi
     "${CC:-cc}" -std=gnu11 -O2 "${obsi[@]}" -Iobs tests/unix_module_smoke.c "${obsl[@]}" -o "$work/smoke"
-    XDG_CONFIG_HOME="$work/config" "$work/smoke" "$binary" "$plugin/data"
+    if [[ -z ${DISPLAY:-} ]]; then
+        command -v xvfb-run >/dev/null || { echo 'Headless Linux loader smoke requires xvfb and xauth.' >&2; return 3; }
+        XDG_CONFIG_HOME="$work/config" xvfb-run -a "$work/smoke" "$binary" "$plugin/data"
+    else
+        XDG_CONFIG_HOME="$work/config" "$work/smoke" "$binary" "$plugin/data"
+    fi
     tar -czf "$root/dist/obs-lan-tally-v$version-linux-x86_64.tar.gz" -C "$work/stage" obs-lan-tally
 }
 fetch() {
