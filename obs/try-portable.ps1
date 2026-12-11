@@ -1,34 +1,39 @@
-param([string]$ObsRoot=(Join-Path $env:ProgramFiles 'obs-studio'),[ValidatePattern('^[a-z0-9-]{1,24}
-$ErrorActionPreference='Stop'
-$root=Split-Path -Parent $PSScriptRoot
-$base=if($Instance -eq 'default'){Join-Path $root '.lab\obs-portable'}else{Join-Path $root ".lab\obs-portable-$Instance"}
-$exe=Join-Path $base 'bin\64bit\obs64.exe'
-$plugin=Join-Path $root '.lab\obs-tally-lan.dll'
-if(!(Test-Path -LiteralPath $plugin)){throw 'Build the plugin first.'}
-if(Get-Process obs64 -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $exe}){throw 'The separate portable OBS is already running.'}
-if(!(Test-Path -LiteralPath $exe)){
-  & robocopy.exe $ObsRoot $base /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
-  if($LASTEXITCODE -gt 7){throw "Portable copy failed: $LASTEXITCODE"}
+param(
+    [string]$ObsRoot = (Join-Path $env:ProgramFiles 'obs-studio'),
+    [ValidatePattern('^[a-z0-9-]{1,24}$')]
+    [string]$Instance = 'default',
+    [switch]$ValidateOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$base = if ($Instance -eq 'default') {
+    Join-Path $root '.lab\obs-portable'
+} else {
+    Join-Path $root ".lab\obs-portable-$Instance"
 }
-$marker=Join-Path $base 'portable_mode.txt'
-if(!(Test-Path -LiteralPath $marker)){New-Item -ItemType File $marker|Out-Null}
-Copy-Item -LiteralPath $plugin -Destination (Join-Path $base 'obs-plugins\64bit') -Force
-$proc=Start-Process -FilePath $exe -ArgumentList '--portable','--multi','--disable-shutdown-check' -WorkingDirectory (Split-Path -Parent $exe) -PassThru
-"Separate OBS Tally PID $($proc.Id)"
-)][string]$Instance='default')
-$ErrorActionPreference='Stop'
-$root=Split-Path -Parent $PSScriptRoot
-$base=if($Instance -eq 'default'){Join-Path $root '.lab\obs-portable'}else{Join-Path $root ".lab\obs-portable-$Instance"}
-$exe=Join-Path $base 'bin\64bit\obs64.exe'
-$plugin=Join-Path $root '.lab\obs-tally-lan.dll'
-if(!(Test-Path -LiteralPath $plugin)){throw 'Build the plugin first.'}
-if(Get-Process obs64 -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $exe}){throw 'The separate portable OBS is already running.'}
-if(!(Test-Path -LiteralPath $exe)){
-  & robocopy.exe $ObsRoot $base /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
-  if($LASTEXITCODE -gt 7){throw "Portable copy failed: $LASTEXITCODE"}
+$exe = Join-Path $base 'bin\64bit\obs64.exe'
+$plugin = Join-Path $root '.lab\obs-tally-lan.dll'
+if (!(Test-Path -LiteralPath $plugin)) { throw 'Build the plugin first.' }
+$demo = Join-Path $base 'config\obs-studio\basic\scenes\Tally_4_escenas_demo.json'
+$arguments = @('--portable','--multi','--disable-shutdown-check')
+if ($Instance -eq 'thumbnails' -and (Test-Path -LiteralPath $demo)) {
+    $arguments += @('--studio-mode','--collection','"Tally 4 escenas demo"')
 }
-$marker=Join-Path $base 'portable_mode.txt'
-if(!(Test-Path -LiteralPath $marker)){New-Item -ItemType File $marker|Out-Null}
+if ($ValidateOnly) {
+    "Validated OBS Tally instance: $Instance. No files or processes changed."
+    return
+}
+$running = Get-Process obs64 -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -eq $exe
+}
+if ($running) { throw 'The separate portable OBS is already running.' }
+if (!(Test-Path -LiteralPath $exe)) {
+    & robocopy.exe $ObsRoot $base /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -gt 7) { throw "Portable copy failed: $LASTEXITCODE" }
+}
+$marker = Join-Path $base 'portable_mode.txt'
+if (!(Test-Path -LiteralPath $marker)) { New-Item -ItemType File -Path $marker | Out-Null }
 Copy-Item -LiteralPath $plugin -Destination (Join-Path $base 'obs-plugins\64bit') -Force
-$proc=Start-Process -FilePath $exe -ArgumentList '--portable','--multi','--disable-shutdown-check' -WorkingDirectory (Split-Path -Parent $exe) -PassThru
+$proc = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $exe) -PassThru
 "Separate OBS Tally PID $($proc.Id)"
