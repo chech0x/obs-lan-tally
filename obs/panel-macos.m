@@ -9,7 +9,7 @@
 @property(strong) NSTextField *ip;
 @property(strong) NSImageView *qr;
 @property(strong) NSButton *toggle;
-@property(strong) NSButton *copy;
+@property(strong) NSButton *sendLinkButton;
 @property(strong) NSButton *switchQR;
 @property(assign) BOOL fallback;
 @end
@@ -34,7 +34,7 @@
     self.toggle.title=active?@"Detener Tally":@"Iniciar Tally";
     self.mdns.stringValue=active?[self url:YES]:@"";
     self.ip.stringValue=active?[self url:NO]:@"";
-    self.copy.enabled=active;
+    self.sendLinkButton.enabled=active;
     self.switchQR.enabled=active&&self.mdns.stringValue.length>0;
     self.switchQR.title=self.fallback?@"Mostrar QR mDNS":@"Mostrar QR por IP";
     self.qr.image=nil;
@@ -71,7 +71,7 @@
     [self refresh];
     if(result<0)self.status.stringValue=result==-1?@"No hay una dirección LAN disponible.":@"No se pudo abrir Tally.";
 }
-- (void)copy:(id)sender {
+- (void)handleCopy:(id)sender {
     (void)sender;
     NSString *link=self.mdns.stringValue.length?self.mdns.stringValue:self.ip.stringValue;
     if(link.length){ NSPasteboard *paste=[NSPasteboard generalPasteboard]; [paste clearContents];[paste setString:link forType:NSPasteboardTypeString]; }
@@ -107,9 +107,9 @@
     self.ip=[NSTextField new];self.ip.editable=NO;self.ip.selectable=YES;
     [stack addArrangedSubview:self.ip];[self.ip.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active=YES;
     self.toggle=[NSButton buttonWithTitle:@"Iniciar Tally" target:self action:@selector(toggle:)];
-    self.copy=[NSButton buttonWithTitle:@"Copiar enlace principal" target:self action:@selector(copy:)];
+    self.sendLinkButton=[NSButton buttonWithTitle:@"Copiar enlace principal" target:self action:@selector(handleCopy:)];
     self.switchQR=[NSButton buttonWithTitle:@"Mostrar QR por IP" target:self action:@selector(alternate:)];
-    NSStackView *buttons=[NSStackView stackViewWithViews:@[self.toggle,self.copy,self.switchQR]];
+    NSStackView *buttons=[NSStackView stackViewWithViews:@[self.toggle,self.sendLinkButton,self.switchQR]];
     buttons.orientation=NSUserInterfaceLayoutOrientationHorizontal;[stack addArrangedSubview:buttons];
     NSButton *pin=[NSButton checkboxWithTitle:@"Siempre encima" target:self action:@selector(pin:)];
     pin.state=NSControlStateValueOn;[stack addArrangedSubview:pin];
