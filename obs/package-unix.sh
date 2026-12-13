@@ -66,12 +66,13 @@ mac_build() {
     macos_arch_allowed "$(uname -s)" "$(uname -m)" "$translated" || {
         echo "$target requires genuine macOS $mac_arch; Rosetta and cross-builds are not supported." >&2; return 2;
     }
-    local obs_version=33.1.0-beta1 base src_name dmg_name src dmg deps simde
+    local obs_version="$mac_obs_version" base src_name dmg_name src dmg deps simde dep_name
     base="https://github.com/obsproject/obs-studio/releases/download/$obs_version/"
     src_name="OBS-Studio-$obs_version-Sources.tar.gz"; dmg_name="OBS-Studio-$obs_version-macOS-$mac_obs_suffix.dmg"
-    src="$(fetch "$src_name" "$base$src_name" 61919cfcc5866bda225aa756ab3f75585a719538f19a1bbd0ccb9b287073d588)"
+    src="$(fetch "$src_name" "$base$src_name" "$mac_obs_source_sha256")"
     dmg="$(fetch "$dmg_name" "$base$dmg_name" "$mac_obs_sha256")"
-    deps="$(fetch macos-deps-2026-10-23-universal.tar.xz https://github.com/obsproject/obs-deps/releases/download/2026-10-23/macos-deps-2026-10-23-universal.tar.xz 6ded92c5d97f1d1b5effa07be13cc9f539826aa9c65013a15872328e39acffbf)"
+    dep_name="macos-deps-$mac_obs_deps_version-universal.tar.xz"
+    deps="$(fetch "$dep_name" "https://github.com/obsproject/obs-deps/releases/download/$mac_obs_deps_version/$dep_name" "$mac_obs_deps_sha256")"
     mkdir -p "$mount" "$work/source" "$work/deps" "$work/config" "$work/components"
     local top="obs-studio-$obs_version-sources"
     tar -xzf "$src" -C "$work/source" "$top/libobs" "$top/frontend/api"
