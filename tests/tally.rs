@@ -28,7 +28,7 @@ async fn native_socket_first_current_update_disconnection_and_restart(){
     let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
     let address=server.address;
     assert!(Server::start(Ipv4Addr::LOCALHOST,address.port(),false).is_err());
-    let url=format!("ws://{address}/tally?key={}",server.key);
+    let url=format!("ws://{address}/tally?key={}",server.key());
     let origin=format!("http://{address}");
     let mut bad=url.clone().into_client_request().unwrap();
     bad.headers_mut().insert("Origin","http://outside.invalid".parse().unwrap());
@@ -90,7 +90,7 @@ fn m_dns_url_preference_and_ip_fallback(){
     srv.hostname=Some("obs-tally-test.local".to_string());
     assert!(srv.link(true).starts_with("http://obs-tally-test.local:"));
     assert!(srv.link(false).starts_with("http://127.0.0.1:"));
-    assert!(srv.link(true).ends_with(srv.key.as_str()));
+    assert!(srv.link(true).ends_with(srv.key().as_str()));
 }
 #[test]
 fn switch_back_to_same_name_does_not_revive_old_image_path(){

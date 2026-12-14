@@ -4,6 +4,8 @@ use tokio::sync::watch;
 mod thumbs;
 mod http_transport;
 mod watchdog;
+mod identity;
+use identity::{Identity,Store};
 use http_transport::{Project,CLIENT_LIMIT};
 pub use thumbs::{Role,Thumbnails,encode_jpeg};
 use thumbs::View;
@@ -31,7 +33,8 @@ fn random_key()->std::io::Result<String>{
 }
 struct Pixels { role:Role,revision:u64,rgba:Vec<u8>,width:u16,height:u16 }
 pub struct Server {
-    pub address:SocketAddrV4,pub key:String,pub hostname:Option<String>,
+    pub address:SocketAddrV4,pub hostname:Option<String>,
+    key:watch::Sender<Arc<str>>, store:Option<Store>, key_changed:Arc<std::sync::atomic::AtomicBool>,
     tx:watch::Sender<View>, images:Arc<Mutex<Thumbnails>>, pixels:Option<std::sync::mpsc::SyncSender<Pixels>>, encoder:Option<thread::JoinHandle<()>>, stop:Option<std::sync::mpsc::Sender<()>>, thread:Option<thread::JoinHandle<()>>,
     mdns:Option<(mdns_sd::ServiceDaemon,String)>,
     watchdog:Arc<watchdog::State>,
@@ -43,9 +46,9 @@ impl Server {
         Self::start_policy(ip,port,advertise,false)
     }
     pub fn start_policy(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool)->std::io::Result<Self>{
-        Self::start_native(ip,prefer,advertise,allow_alternate,false)
+        Self::start_native(ip,prefer,advertise,allow_alternate,false,None)
     }
-    fn start_native(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool,use_producer:bool)->std::io::Result<Self>{
+    fn start_native(ip:Ipv4Addr,prefer:u16,advertise:bool,allow_alternate:bool,use_producer:bool,store:Option<Store>)->std::io::Result<Self>{
         if !allows_address(ip){return Err(std::io::Error::other("Select a LAN interface"))}
         let listener=match TcpListener::bind(SocketAddrV4::new(ip,prefer)){
             Ok(listener)=>listener,
@@ -56,11 +59,14 @@ impl Server {
         };
         listener.set_nonblocking(true)?;
         let std::net::SocketAddr::V4(address)=listener.local_addr()? else{unreachable!()};
-        let key=random_key()?;
+        let id=match &store{Some(store)=>store.initialize()?,None=>Identity::fresh()?};
+        let (key,keys)=watch::channel(Arc::<str>::from(id.key));
+        let key_changed=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut hostname=None;
         let mut mdns=None;
         if advertise&&!ip.is_loopback(){
-            let label=format!("obs-tally-{}",&random_key()?[..8]);
+            let label=if address.port()==prefer{format!("obs-tally-{}",id.label)}
+                else{format!("obs-tally-{}-{}",id.label,address.port())};
             let host=format!("{label}.local.");
             let kind="_http._tcp.local.";
             if let Ok(daemon)=mdns_sd::ServiceDaemon::new(){
@@ -86,15 +92,20 @@ impl Server {
         let (_,stopping)=watch::channel(false);
         let clients=Arc::new(tokio::sync::Semaphore::new(CLIENT_LIMIT as usize));
         let route=Project{
-            key:key.clone().into(),host:address.to_string().into(),alt:hostname.as_ref().map(|h|format!("{h}:{}",address.port())).unwrap_or_default().into(), snapshots,
+            key:keys,host:address.to_string().into(),alt:hostname.as_ref().map(|h|format!("{h}:{}",address.port())).unwrap_or_default().into(), snapshots,
             clients,stopping,images:images.clone(),probe_key:random_key()?.into(),
             local_address:std::net::IpAddr::V4(ip), use_producer,
         };
         let watchdog=Arc::new(watchdog::State::default());
         let supervisor=watchdog.clone();
         let (refresh_images,refresh_tx)=(images.clone(),tx.clone());
+        let (worker_store,worker_key,worker_changed)=(store.clone(),key.clone(),key_changed.clone());
         let worker=thread::Builder::new().name("tally-watchdog".into()).spawn(move||
             watchdog::supervise(listener,address.into(),route,supervisor,stopped,move||{
+                if let Some(store)=&worker_store {
+                    store.poll(|id|update_key(&worker_key,&worker_changed,id.key));
+                }
+            },move||{
                 if let Ok(mut thumbs)=refresh_images.lock(){
                     thumbs.invalidate();
                     refresh_tx.send_replace(thumbs.view());
@@ -102,7 +113,7 @@ impl Server {
             })
         )?;
         #[cfg(test)] let (recoveries,fail_probe)=(watchdog.recoveries.clone(),watchdog.fail_probe.clone());
-        Ok(Self{address,key,hostname,tx,images,pixels:Some(pixels),encoder:Some(encoder),stop:Some(stop),thread:Some(worker),mdns,watchdog,
+        Ok(Self{address,key,store,key_changed,hostname,tx,images,pixels:Some(pixels),encoder:Some(encoder),stop:Some(stop),thread:Some(worker),mdns,watchdog,
             #[cfg(test)] recoveries, #[cfg(test)] fail_probe})
     }
     fn is_running(&self)->bool{self.thread.as_ref().is_some_and(|worker|!worker.is_finished())}
@@ -116,10 +127,21 @@ impl Server {
         if !self.images.lock().is_ok_and(|s|s.accepts(role,revision)){return false}
         self.pixels.as_ref().is_some_and(|q|q.try_send(Pixels{role,revision,rgba,width,height}).is_ok())
     }
+    pub fn key(&self)->String{self.key.borrow().to_string()}
+    fn rotate_key(&self)->std::io::Result<()>{
+        let store=self.store.as_ref().ok_or_else(||std::io::Error::other("Tally persistent identity unavailable"))?;
+        store.rotate(|id|update_key(&self.key,&self.key_changed,id.key))
+    }
     pub fn link(&self,mdns:bool)->String{
        let host=if mdns{self.hostname.as_ref().map(|h|format!("{h}:{}",self.address.port())).unwrap_or_else(||self.address.to_string())}else{self.address.to_string()};
-       format!("http://{host}/#{}",self.key)
+       format!("http://{host}/#{}",self.key.borrow().as_ref())
     }
+}
+fn update_key(key:&watch::Sender<Arc<str>>,changed:&std::sync::atomic::AtomicBool,new:String){
+    if key.send_if_modified(|current|{
+        if current.as_ref()==new{return false}
+        *current=Arc::from(new);true
+    }) { changed.store(true,std::sync::atomic::Ordering::Release); }
 }
 impl Drop for Server{
     fn drop(&mut self){
@@ -164,17 +186,27 @@ pub extern "C" fn tally_start_alternate()->i32{start_panel(true)}
 fn start_panel(alternate:bool)->i32{
     let test=std::env::var_os("OBS_TALLY_LOOPBACK_TEST").is_some();
     let Some(ip)=(if test{Some(Ipv4Addr::LOCALHOST)}else{preferred_ip()}) else{return -1};
-    start_panel_at(ip,8773,!test,alternate)
+    let store=if test {None}else{match Store::for_user(){Ok(store)=>store,Err(_)=>return -2}};
+    start_panel_at(ip,8773,!test,alternate,store)
 }
-fn start_panel_at(ip:Ipv4Addr,port:u16,advertise:bool,alternate:bool)->i32{
+fn start_panel_at(ip:Ipv4Addr,port:u16,advertise:bool,alternate:bool,store:Option<Store>)->i32{
     let Ok(mut live)=PANEL.lock() else{return -2};
     if live.as_ref().is_some_and(Server::is_running){return 1}
-    let server=match Server::start_native(ip,port,advertise,alternate,true){
+    let server=match Server::start_native(ip,port,advertise,alternate,true,store){
         Ok(server)=>server,
         Err(error) if error.kind()==std::io::ErrorKind::AddrInUse=>return -3,
         Err(_)=>return -2,
     };
     *live=Some(server);0
+}
+/// Only the panel calls this after explicit confirmation; no LAN route rotates keys.
+#[no_mangle]
+pub extern "C" fn tally_rotate_key(confirmed:bool)->bool{
+    confirmed&&PANEL.lock().ok().and_then(|slot|slot.as_ref().filter(|s|s.is_running()).map(|s|s.rotate_key().is_ok())).unwrap_or(false)
+}
+#[no_mangle]
+pub extern "C" fn tally_key_changed()->bool{
+    PANEL.lock().ok().and_then(|slot|slot.as_ref().map(|s|s.key_changed.swap(false,std::sync::atomic::Ordering::AcqRel))).unwrap_or(false)
 }
 #[no_mangle]
 pub extern "C" fn tally_stop(){if let Ok(mut s)=PANEL.lock(){drop(s.take());}}
@@ -252,15 +284,17 @@ pub extern "C" fn tally_bound_port() -> u16 {
 mod worker_health_tests {
     use super::*;
     #[test]
-    fn dead_panel_worker_stays_failed_until_explicit_restart_and_rotates_key() {
+    fn dead_panel_worker_stays_failed_and_explicit_restart_keeps_the_persisted_key() {
         let ip=Ipv4Addr::LOCALHOST;
-        assert_eq!(start_panel_at(ip,0,false,false),0);
+        let path=std::env::temp_dir().join(format!("tally-panel-test-{}",random_key().unwrap()));
+        let store=Store::fixture(path.clone());
+        assert_eq!(start_panel_at(ip,0,false,false,Some(store.clone())),0);
         assert_eq!(tally_health(),1);
         let old_key={
             let mut slot=PANEL.lock().unwrap();
             let server=slot.as_mut().unwrap();
             server.stop.take().unwrap().send(()).unwrap();
-            server.key.clone()
+            server.key()
         };
         let deadline=std::time::Instant::now()+Duration::from_secs(2);
         while tally_health()==1 && std::time::Instant::now()<deadline { thread::yield_now(); }
@@ -270,17 +304,33 @@ mod worker_health_tests {
         let mut bytes=[0u8;256];
         assert_eq!(unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())},0);
         assert_eq!(unsafe{tally_qr(false,bytes.as_mut_ptr(),bytes.len())},0);
-        assert_eq!(start_panel_at(ip,0,false,false),0);
+        assert_eq!(start_panel_at(ip,0,false,false,Some(store.clone())),0);
         assert_eq!(tally_health(),1);
-        assert_ne!(PANEL.lock().unwrap().as_ref().unwrap().key,old_key);
+        assert_eq!(PANEL.lock().unwrap().as_ref().unwrap().key(),old_key);
+        assert!(!tally_rotate_key(false)); // Cancelling is a no-op.
+        assert_eq!(PANEL.lock().unwrap().as_ref().unwrap().key(),old_key);
+        assert!(tally_rotate_key(true));
+        let rotated=PANEL.lock().unwrap().as_ref().unwrap().key();
+        assert_ne!(rotated,old_key);
+        assert_eq!(store.initialize().unwrap().key,rotated);
+        assert_eq!(tally_health(),1);
+        assert!(tally_key_changed());
+        let moved=path.with_extension("backup");
+        std::fs::rename(&path,&moved).unwrap();
+        std::fs::write(&path,b"fixture").unwrap();
+        assert!(!tally_rotate_key(true));
+        assert_eq!(PANEL.lock().unwrap().as_ref().unwrap().key(),rotated);
+        assert_eq!(tally_health(),1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&moved,&path).unwrap();
         tally_stop();
         assert_eq!(tally_health(),0);
 
         let existing=Server::start(ip,0,false).unwrap();
         let busy=existing.address.port();
-        assert_eq!(start_panel_at(ip,busy,false,false),-3);
+        assert_eq!(start_panel_at(ip,busy,false,false,None),-3);
         assert_eq!(tally_health(),0);
-        assert_eq!(start_panel_at(ip,busy,false,true),0);
+        assert_eq!(start_panel_at(ip,busy,false,true,None),0);
         let alternate=tally_bound_port();
         assert_ne!(alternate,busy);
         let size=unsafe{tally_url(false,bytes.as_mut_ptr(),bytes.len())};
@@ -294,6 +344,7 @@ mod worker_health_tests {
         assert!(std::net::TcpStream::connect(existing.address).is_ok());
         tally_stop();
         assert!(std::net::TcpStream::connect(existing.address).is_ok());
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
 #[cfg(test)]
@@ -303,7 +354,10 @@ mod watchdog_tests {
 
     #[tokio::test]
     async fn owned_worker_recovers_with_same_link_and_unstale_current_snapshot() {
-        let server=Server::start(Ipv4Addr::LOCALHOST,0,false).unwrap();
+        let path=std::env::temp_dir().join(format!("tally-watchdog-test-{}",random_key().unwrap()));
+        let store=Store::fixture(path.clone());
+        let server=Server::start_native(Ipv4Addr::LOCALHOST,0,false,false,false,Some(store.clone())).unwrap();
+        let persisted_key=server.key();
         let link=server.link(false);
         let port=server.address.port();
         let (old,_)=server.set(Snapshot::new(Some("Camera"),None,false));
@@ -317,17 +371,69 @@ mod watchdog_tests {
         assert_eq!(server.recoveries.load(std::sync::atomic::Ordering::Acquire),1);
         assert_eq!(server.link(false),link);
         assert_eq!(server.address.port(),port);
+        assert_eq!(store.initialize().unwrap().key,persisted_key);
         assert!(!server.images.lock().unwrap().accepts(Role::Program,old));
         assert!(server.set(Snapshot::new(Some("Camera"),None,false)).0>old);
         use futures_util::StreamExt;
         let addr=server.address;
-        let mut req=format!("ws://{addr}/tally?key={}",server.key).into_client_request().unwrap();
+        let mut req=format!("ws://{addr}/tally?key={}",server.key()).into_client_request().unwrap();
         req.headers_mut().insert("Origin",format!("http://{addr}").parse().unwrap());
         let (mut peer,_)=tokio::time::timeout(Duration::from_secs(2),connect_async(req)).await.unwrap().unwrap();
         let reply=tokio::time::timeout(Duration::from_secs(2),peer.next()).await.unwrap().unwrap().unwrap().into_text().unwrap();
         assert!(reply.contains("\"program\":\"Camera\""));
         drop(server);
         assert!(std::net::TcpListener::bind(addr).is_ok());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[tokio::test]
+    async fn rotation_disconnects_previous_key_and_preserves_listening_address_and_watchdog() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::{Error, Message, protocol::frame::coding::CloseCode};
+        let path=std::env::temp_dir().join(format!("tally-rotate-test-{}",random_key().unwrap()));
+        let store=Store::fixture(path.clone());
+        let server=Server::start_native(Ipv4Addr::LOCALHOST,0,false,false,false,Some(store.clone())).unwrap();
+        let address=server.address;
+        fn request(address:SocketAddrV4,key:&str)->tokio_tungstenite::tungstenite::handshake::client::Request{
+            let mut req=format!("ws://{address}/tally?key={key}").into_client_request().unwrap();
+            req.headers_mut().insert("Origin",format!("http://{address}").parse().unwrap());req
+        }
+        let old_key=server.key();
+        let (mut old,_)=connect_async(request(address,&old_key)).await.unwrap();
+        assert!(matches!(old.next().await,Some(Ok(Message::Text(_)))));
+        server.rotate_key().unwrap();
+        assert_eq!(server.address,address);
+        let new_key=server.key();
+        assert_ne!(new_key,old_key);
+        assert_eq!(new_key,store.initialize().unwrap().key);
+        let next=tokio::time::timeout(Duration::from_secs(1),old.next()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(next,Message::Close(Some(f)) if f.code==CloseCode::Policy));
+        assert!(matches!(connect_async(request(address,&old_key)).await,Err(Error::Http(r)) if r.status()==403));
+        let (mut new,_)=connect_async(request(address,&new_key)).await.unwrap();
+        assert!(matches!(new.next().await,Some(Ok(Message::Text(_)))));
+        // A second OBS using the same per-user store gets the new key without a rebind.
+        store.rotate(|_|{}).unwrap();
+        let external=store.initialize().unwrap().key;
+        let until=tokio::time::Instant::now()+Duration::from_secs(2);
+        while server.key()!=external&&tokio::time::Instant::now()<until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.key(),external);
+        assert!(matches!(connect_async(request(address,&new_key)).await,Err(Error::Http(r)) if r.status()==403));
+        let next=tokio::time::timeout(Duration::from_secs(2),async {
+            while let Some(frame)=new.next().await{
+                if let Ok(Message::Close(Some(frame)))=frame {return Some(frame.code)}
+            }
+            None
+        }).await.unwrap();
+        assert_eq!(next,Some(CloseCode::Policy));
+        assert_eq!(server.watchdog.recoveries.load(std::sync::atomic::Ordering::Acquire),0);
+        drop(new);drop(old);drop(server);
+        let server=Server::start_native(Ipv4Addr::LOCALHOST,address.port(),false,false,false,Some(store)).unwrap();
+        assert_eq!(server.address,address);
+        assert_eq!(server.key(),external);
+        assert!(matches!(connect_async(request(address,&old_key)).await,Err(Error::Http(r)) if r.status()==403));
+        drop(server);
+        std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn idle_does_not_restart_worker_panic_does_and_manual_stop_cancels(){

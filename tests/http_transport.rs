@@ -27,7 +27,7 @@ async fn upgrade_rejects_ambiguous_headers_bad_keys_and_wrong_http_method(){
     let address=server.address;
     let upgrade=|fields:&str,key:&str|format!(
         "GET /tally?key={} HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nConnection: upGrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n{}\r\n",
-        server.key,address,address,key,fields);
+        server.key(),address,address,key,fields);
     let valid="dGhlIHNhbXBsZSBub25jZQ==";
     assert!(raw(address,upgrade("",valid)).await.starts_with("HTTP/1.1 101"));
     assert!(raw(address,upgrade("Host: other.invalid\r\n",valid)).await.starts_with("HTTP/1.1 403"));

@@ -18,6 +18,8 @@ extern uint32_t tally_preferred_ipv4(void);
 extern uint16_t tally_bound_port(void);
 extern void tally_stop(void);
 extern int tally_health(void);
+extern bool tally_rotate_key(bool confirmed);
+extern bool tally_key_changed(void);
 extern bool tally_recovery_pending(void);
 extern void tally_publish(const char *program,const char *preview,bool studio,uint64_t *revisions);
 extern void tally_pixels(uint8_t role,uint64_t revision,const uint8_t *data,size_t stride,uint16_t w,uint16_t h);
@@ -29,10 +31,10 @@ static const wchar_t CLASS_NAME[]=L"OBS_TALLY_LAN_TOOL_PANEL";
 static bool running=false, closed=false, watchdog_warning=false;
 static uint8_t qr[4096], ip[150], mdns[150];
 static size_t side;
-static enum {BTN_TOGGLE=100,BTN_COPY=101,BTN_MDNS=102,BTN_QR=103,BTN_PIN=104} btns;
+static enum {BTN_TOGGLE=100,BTN_COPY=101,BTN_MDNS=102,BTN_QR=103,BTN_PIN=104,BTN_ROTATE_KEY=105} btns;
 static HBRUSH background_brush,field_brush;
 static HFONT heading_font;
-static HWND copy_mdns,qr_toggle,pin;
+static HWND copy_mdns,qr_toggle,pin,rotate_key;
 static bool fallback_qr;
 static struct tally_ipc *listener_ipc;
 static volatile LONG peer_stop_requested;
@@ -152,7 +154,7 @@ static void show_stopped(const wchar_t *reason){
   SetWindowTextW(control,L"Iniciar Tally");
   side=0;ip[0]=0;mdns[0]=0;fallback_qr=false;
   EnableWindow(copy_mdns,FALSE);EnableWindow(qr_toggle,FALSE);
-  EnableWindow(copy_button,FALSE);
+  EnableWindow(copy_button,FALSE);EnableWindow(rotate_key,FALSE);
   InvalidateRect(panel,NULL,TRUE);
 }
 static void clear_running(const wchar_t *reason,bool failed){
@@ -170,6 +172,7 @@ static void clear_running(const wchar_t *reason,bool failed){
   if(panel)show_stopped(reason);
 }
 static void stop_running(const wchar_t *reason){clear_running(reason,false);}
+static void refresh_links(bool reset_preference);
 static void check_health(void){
   if(!running)return;
   const int health=tally_health();
@@ -184,6 +187,7 @@ static void check_health(void){
     blog(LOG_INFO,"OBS Tally LAN: transport recovered at the same port");
     SetWindowTextW(message,L"En l\u00ednea. Escanea desde la misma Wi-Fi.");
   }
+  if(tally_key_changed())refresh_links(false);
   snapshot(); /* sample actual Program/Preview even if an OBS event was missed */
 }
 static void remote_stop(void *p){
@@ -199,17 +203,38 @@ static void ready_panel(void){
   blog(LOG_INFO,"OBS Tally LAN: listening (port=%u)",(unsigned)port);
   SetTimer(panel,TALLY_HEALTH_TIMER,500,NULL);
   snapshot();
-  if(tally_url(false,ip,sizeof ip))set_utf8(ip_text,ip);
-  if(tally_url(true,mdns,sizeof mdns))set_utf8(mdns_text,mdns);
-  else SetWindowTextW(mdns_text,L"mDNS no disponible. Usa la IP del QR.");
-  fallback_qr=!mdns[0];
-  side=tally_qr(!fallback_qr,qr,sizeof qr);
-  SetWindowTextW(qr_toggle,L"Mostrar QR por IP");
-  EnableWindow(copy_mdns,mdns[0]!=0);EnableWindow(qr_toggle,mdns[0]!=0);
+  refresh_links(true);
   SetWindowTextW(message,L"En l\u00ednea. Escanea desde la misma Wi-Fi.");
   SetWindowTextW(control,L"Detener Tally");
-  EnableWindow(copy_button,TRUE);
+}
+static void refresh_links(bool reset_preference){
+  ip[0]=0;mdns[0]=0;
+  if(tally_url(false,ip,sizeof ip))set_utf8(ip_text,ip);
+  else SetWindowTextW(ip_text,L"");
+  if(tally_url(true,mdns,sizeof mdns))set_utf8(mdns_text,mdns);
+  else SetWindowTextW(mdns_text,L"mDNS no disponible. Usa la IP del QR.");
+  if(reset_preference)fallback_qr=!mdns[0];
+  if(!mdns[0])fallback_qr=true;
+  side=tally_qr(!fallback_qr,qr,sizeof qr);
+  SetWindowTextW(qr_toggle,fallback_qr&&mdns[0]?L"Mostrar QR mDNS":L"Mostrar QR por IP");
+  EnableWindow(copy_mdns,mdns[0]!=0);EnableWindow(qr_toggle,mdns[0]!=0);
+  EnableWindow(copy_button,ip[0]!=0);EnableWindow(rotate_key,running);
   InvalidateRect(panel,NULL,TRUE);
+}
+static void rotate_listener_key(void){
+  check_health();
+  if(!running)return;
+  int choice=MessageBoxW(panel,
+    L"El enlace y QR anteriores dejar\u00e1n de funcionar. Quienes est\u00e9n conectados tendr\u00e1n que escanear el nuevo QR. Tally seguir\u00e1 activo.",
+    L"OBS Tally LAN: renovar clave de acceso",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2);
+  if(choice!=IDOK)return;
+  if(!tally_rotate_key(true)){
+    SetWindowTextW(message,L"No se guard\u00f3 la nueva clave. Tu enlace no cambi\u00f3.");
+    return;
+  }
+  (void)tally_key_changed();
+  refresh_links(false);
+  SetWindowTextW(message,L"Clave renovada. Comparte el nuevo QR.");
 }
 static void toggle(void){
   check_health();
@@ -291,6 +316,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_COMMAND:
       if(LOWORD(wp)==BTN_TOGGLE&&HIWORD(wp)==BN_CLICKED)toggle();
       if(LOWORD(wp)==BTN_COPY&&HIWORD(wp)==BN_CLICKED)clip(hwnd,ip);
+      if(LOWORD(wp)==BTN_ROTATE_KEY&&HIWORD(wp)==BN_CLICKED)rotate_listener_key();
       if(LOWORD(wp)==BTN_MDNS&&HIWORD(wp)==BN_CLICKED)clip(hwnd,mdns);
       if(LOWORD(wp)==BTN_QR&&HIWORD(wp)==BN_CLICKED&&running&&mdns[0]){
         fallback_qr=!fallback_qr;side=tally_qr(!fallback_qr,qr,sizeof qr);
@@ -359,9 +385,10 @@ static void open_panel(void *ctx){
         copy_mdns=item(L"BUTTON",L"Copiar enlace mDNS",303,163,200,32,BS_PUSHBUTTON,BTN_MDNS);
         copy_button=item(L"BUTTON",L"Copiar enlace IP",303,205,200,32,BS_PUSHBUTTON,BTN_COPY);
         qr_toggle=item(L"BUTTON",L"Mostrar QR por IP",303,247,200,32,BS_PUSHBUTTON,BTN_QR);
+        rotate_key=item(L"BUTTON",L"Renovar clave",303,289,125,24,BS_PUSHBUTTON,BTN_ROTATE_KEY);
         pin=item(L"BUTTON",L"Siempre encima",17,437,220,20,BS_AUTOCHECKBOX,BTN_PIN);
         SendMessageW(pin,BM_SETCHECK,BST_CHECKED,0);
-        EnableWindow(copy_button,FALSE);EnableWindow(copy_mdns,FALSE);EnableWindow(qr_toggle,FALSE);
+        EnableWindow(copy_button,FALSE);EnableWindow(copy_mdns,FALSE);EnableWindow(qr_toggle,FALSE);EnableWindow(rotate_key,FALSE);
     }
     check_health();
     ShowWindow(panel,SW_SHOWNORMAL);

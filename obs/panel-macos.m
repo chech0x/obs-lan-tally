@@ -1,6 +1,9 @@
 #import <AppKit/AppKit.h>
 #include <string.h>
 #include "tally-unix.h"
+#include "tally-ipc.h"
+#include "tally-conflict.h"
+extern uint32_t tally_preferred_ipv4(void);
 
 @interface TallyPanel : NSObject
 @property(strong) NSPanel *window;
@@ -11,10 +14,12 @@
 @property(strong) NSButton *toggle;
 @property(strong) NSButton *sendLinkButton;
 @property(strong) NSButton *switchQR;
+@property(strong) NSButton *rotateKey;
 @property(assign) BOOL fallback;
 @property(assign) BOOL online;
 @property(assign) int lastHealth;
 @property(strong) NSTimer *health;
+@property(strong) NSTimer *rebind;
 @end
 
 @implementation TallyPanel
@@ -38,6 +43,7 @@
     self.mdns.stringValue=active?[self url:YES]:@"";
     self.ip.stringValue=active?[self url:NO]:@"";
     self.sendLinkButton.enabled=active;
+    self.rotateKey.enabled=active;
     self.switchQR.enabled=active&&self.mdns.stringValue.length>0;
     self.switchQR.title=self.fallback?@"Mostrar QR mDNS":@"Mostrar QR por IP";
     self.qr.image=nil;
@@ -58,21 +64,75 @@
     [image addRepresentation:rep];
     self.qr.image=image;
 }
+- (void)finishStart:(int)result {
+    self.fallback=NO;
+    [self refresh];
+    if(result<0)self.status.stringValue=result==-1?@"No hay una dirección LAN disponible.":
+        result==-3?@"El puerto sigue ocupado. Reintenta o usa otro puerto.":@"No se pudo abrir Tally.";
+}
+- (void)waitForPort:(uint32_t)address {
+    self.toggle.enabled=NO;
+    self.status.stringValue=@"Esperando que el otro Tally libere el puerto…";
+    __weak TallyPanel *weakSelf=self;
+    __block unsigned retries=0;
+    self.rebind=[NSTimer scheduledTimerWithTimeInterval:.1 repeats:YES block:^(NSTimer *timer){
+        TallyPanel *owner=weakSelf;
+        if(!owner){[timer invalidate];return;}
+        int result=tally_preferred_ipv4()==address?tally_unix_start(false):-2;
+        if(result==-3&&++retries<25)return;
+        [timer invalidate];owner.rebind=nil;owner.toggle.enabled=YES;
+        [owner finishStart:result];
+    }];
+}
 - (void)toggle:(id)sender {
     (void)sender;
+    if(self.rebind)return;
     if(tally_unix_active()){tally_unix_stop();self.fallback=NO;[self refresh];return;}
     int result=tally_unix_start(false);
     if(result==-3){
+        struct tally_peer peer={0};
+        uint32_t addr=tally_preferred_ipv4();
+        bool verified=addr&&tally_ipc_probe(addr,8773,&peer);
         NSAlert *prompt=[NSAlert new];
-        prompt.messageText=@"Puerto ocupado";
-        prompt.informativeText=@"El puerto 8773 está ocupado. Puedes iniciar este Tally en otro puerto sin detener nada.";
-        [prompt addButtonWithTitle:@"Cancelar"];[prompt addButtonWithTitle:@"Usar otro puerto"];
-        if([prompt runModal]!=NSAlertSecondButtonReturn)return;
+        prompt.messageText=verified?@"Otro Tally está activo":@"Puerto ocupado";
+        prompt.informativeText=verified?
+            @"Otro OBS Tally LAN tuyo usa el puerto 8773. Puedes detener solo ese servicio y usar el mismo puerto, sin cerrar OBS, o dejarlo activo y usar otro puerto.":
+            @"El puerto 8773 está ocupado. Puedes iniciar este Tally en otro puerto sin detener nada.";
+        [prompt addButtonWithTitle:@"Cancelar"];
+        [prompt addButtonWithTitle:@"Usar otro puerto"];
+        if(verified)[prompt addButtonWithTitle:@"Detener ese Tally y usar 8773"];
+        NSModalResponse choice=[prompt runModal];
+        enum tally_conflict action=tally_conflict_decide(verified,choice==NSAlertSecondButtonReturn?TALLY_ALTERNATE:
+            choice==NSAlertThirdButtonReturn?TALLY_REUSE:TALLY_CANCEL);
+        if(action==TALLY_CANCEL)return;
+        if(action==TALLY_REUSE){
+            if(tally_preferred_ipv4()!=addr||!tally_ipc_request_stop(addr,8773,&peer)){
+                [self refresh];
+                self.status.stringValue=@"No pude confirmar la respuesta del otro Tally. Reintenta.";
+                return;
+            }
+            [self waitForPort:addr];return;
+        }
         result=tally_unix_start(true);
     }
-    self.fallback=NO;
+    [self finishStart:result];
+}
+- (void)rotate:(id)sender {
+    (void)sender;
+    if(!tally_unix_active())return;
+    NSAlert *prompt=[NSAlert new];
+    prompt.messageText=@"¿Renovar la clave de acceso?";
+    prompt.informativeText=@"El enlace y QR anteriores dejarán de funcionar. Quienes estén conectados tendrán que escanear el nuevo QR. Tally seguirá activo.";
+    [prompt addButtonWithTitle:@"Cancelar"];
+    [prompt addButtonWithTitle:@"Renovar clave"];
+    if([prompt runModal]!=NSAlertSecondButtonReturn)return;
+    if(!tally_rotate_key(true)){
+        self.status.stringValue=@"No se guardó la nueva clave. Tu enlace no cambió.";
+        return;
+    }
+    (void)tally_key_changed();
     [self refresh];
-    if(result<0)self.status.stringValue=result==-1?@"No hay una dirección LAN disponible.":@"No se pudo abrir Tally.";
+    self.status.stringValue=@"Clave renovada. Comparte el nuevo QR.";
 }
 - (void)handleCopy:(id)sender {
     (void)sender;
@@ -115,11 +175,16 @@
     NSStackView *buttons=[NSStackView stackViewWithViews:@[self.toggle,self.sendLinkButton,self.switchQR]];
     buttons.orientation=NSUserInterfaceLayoutOrientationHorizontal;[stack addArrangedSubview:buttons];
     NSButton *pin=[NSButton checkboxWithTitle:@"Siempre encima" target:self action:@selector(pin:)];
-    pin.state=NSControlStateValueOn;[stack addArrangedSubview:pin];
+    self.rotateKey=[NSButton buttonWithTitle:@"Renovar clave" target:self action:@selector(rotate:)];
+    self.rotateKey.controlSize=NSControlSizeSmall;
+    pin.state=NSControlStateValueOn;
+    NSStackView *settings=[NSStackView stackViewWithViews:@[pin,self.rotateKey]];
+    settings.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    [stack addArrangedSubview:settings];
     __weak TallyPanel *weakSelf=self;
     self.health=[NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(__unused NSTimer *timer){
         TallyPanel *owner=weakSelf;
-        if(owner.online){BOOL active=tally_unix_active();if(!active||tally_health()!=owner.lastHealth)[owner refresh];}
+        if(owner.online){BOOL active=tally_unix_active();if(!active||tally_health()!=owner.lastHealth||tally_key_changed())[owner refresh];}
     }];
     [panel center];return panel;
 }
@@ -133,5 +198,5 @@ void tally_ui_show(void){
     }
 }
 void tally_ui_close(void){
-    @autoreleasepool { if(panel){[panel.health invalidate];[panel.window orderOut:nil];[panel.window close];panel=nil;} }
+    @autoreleasepool { if(panel){[panel.health invalidate];[panel.rebind invalidate];[panel.window orderOut:nil];[panel.window close];panel=nil;} }
 }
