@@ -46,7 +46,7 @@ En ambos Mac, el paquete instala el plugin en `~/Library/Application Support/obs
 2. Si quieres mostrar la próxima escena, activa **Modo estudio** en OBS. Sin ese modo, el celular indica que Preview está desactivado.
 3. El panel muestra el QR y la dirección local. Puedes cerrar el panel sin apagar el servidor. Para apagarlo, usa **Detener Tally** o cierra OBS.
 
-Si el puerto habitual **8773** está ocupado, sigue las alternativas del panel. En Windows, si reconoce otra instancia compatible de Tally, puede ofrecer detener solo ese servicio o usar otro puerto. No se cierra OBS ni se detienen procesos desconocidos. Comparte el QR que corresponda al puerto elegido.
+Si el puerto habitual **8773** está ocupado, sigue las alternativas del panel. En Windows y macOS, si reconoce otra instancia compatible de Tally del mismo usuario, puedes detener solo ese servicio para reutilizar el puerto o dejarlo activo y elegir otro puerto. No se cierra OBS ni se detienen procesos desconocidos. Comparte el QR que corresponda al puerto elegido.
 
 ## 3. Escanea el QR desde el celular
 

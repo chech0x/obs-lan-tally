@@ -4,6 +4,16 @@
 #include <obs-frontend-api.h>
 #include <graphics/vec4.h>
 #include "tally-unix.h"
+#ifdef __APPLE__
+#include <stdatomic.h>
+#include "tally-ipc.h"
+static struct tally_ipc *control;
+static atomic_bool peer_stop;
+static void request_peer_stop(void *unused){(void)unused;atomic_store(&peer_stop,true);}
+static void close_control(void){
+    tally_ipc_close(control);control=NULL;atomic_store(&peer_stop,false);
+}
+#endif
 
 OBS_DECLARE_MODULE();
 
@@ -116,8 +126,17 @@ static void snapshot(void){
     if(preview)obs_source_release(preview);
 }
 bool tally_unix_active(void){
+#ifdef __APPLE__
+    if(running&&atomic_exchange(&peer_stop,false)){
+        tally_unix_stop();
+        blog(LOG_INFO,"OBS Tally LAN: stopped on request from another local Tally");
+    }
+#endif
     if(running&&tally_health()<=0){
         running=false;clear_capture();
+#ifdef __APPLE__
+        close_control();
+#endif
         blog(LOG_WARNING,"OBS Tally LAN: HTTP worker exited unexpectedly; explicit restart required");
     }
     if(running){
@@ -131,12 +150,23 @@ bool tally_unix_active(void){
 int tally_unix_start(bool alternate){
     if(closed)return -2;
     const int result=alternate?tally_start_alternate():tally_start();
-    if(result>=0){running=true;if(tally_unix_active())snapshot();
+    if(result>=0){running=true;
+#ifdef __APPLE__
+        if(result==0&&tally_bound_port()==8773){
+            close_control();
+            control=tally_ipc_open(8773,request_peer_stop,NULL);
+            if(!control)blog(LOG_WARNING,"OBS Tally LAN: local port handoff unavailable; server still works");
+        }
+#endif
+        if(tally_unix_active())snapshot();
         blog(LOG_INFO,"OBS Tally LAN: start requested (port=%u)",(unsigned)tally_bound_port());}
     else blog(LOG_WARNING,"OBS Tally LAN: start failed (code=%d)",result);
     return result;
 }
 void tally_unix_stop(void){
+#ifdef __APPLE__
+    close_control();
+#endif
     if(running){
         const uint16_t port=tally_bound_port();
         running=false;clear_capture();tally_stop();

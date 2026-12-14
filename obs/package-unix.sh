@@ -120,7 +120,10 @@ EOF
     plutil -lint "$bundle/Contents/Info.plist"
     clang -std=c11 -arch "$mac_arch" -O2 -fvisibility=hidden "${includes[@]}" -c obs/unix-plugin.c -o "$work/plugin.o"
     clang -arch "$mac_arch" -O2 -fobjc-arc -fvisibility=hidden "${includes[@]}" -c obs/panel-macos.m -o "$work/panel.o"
-    clang -arch "$mac_arch" -bundle "$work/plugin.o" "$work/panel.o" "$cargo_dir/$mac_rust_target/release/libobs_tally_lan.a" \
+    clang -std=c11 -arch "$mac_arch" -O2 -fvisibility=hidden -c obs/tally-ipc-macos.c -o "$work/ipc.o"
+    clang -std=c11 -arch "$mac_arch" -O2 -Wall -Wextra -Werror -Iobs tests/macos_ipc_fixture.c obs/tally-ipc-macos.c -o "$work/check-ipc"
+    "$work/check-ipc"
+    clang -arch "$mac_arch" -bundle "$work/plugin.o" "$work/panel.o" "$work/ipc.o" "$cargo_dir/$mac_rust_target/release/libobs_tally_lan.a" \
         "$libobs" "$front" -framework AppKit -framework Security -framework SystemConfiguration -liconv -o "$binary"
     [[ "$(lipo -archs "$binary")" == "$mac_arch" ]]
     if otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -vE '^(@rpath/|/usr/lib/|/System/Library/)'; then
