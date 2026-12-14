@@ -79,7 +79,7 @@ fn probe(address:SocketAddr, secret:&str)->std::io::Result<bool>{
     Ok(&status==b"HTTP/1.1 204")
 }
 pub(crate) fn supervise(listener:TcpListener, address:SocketAddr, project:Project, state:Arc<State>,
-    cancel:mpsc::Receiver<()>, mut recovered:impl FnMut(),
+    cancel:mpsc::Receiver<()>, mut tick:impl FnMut(), mut recovered:impl FnMut(),
 ) {
     let start=|bound|Worker::start(bound,project.clone(),state.clone());
     let mut active=start(listener).ok();
@@ -88,6 +88,7 @@ pub(crate) fn supervise(listener:TcpListener, address:SocketAddr, project:Projec
     let mut good=0;
     loop {
         if wait_cancel(&cancel,PROBE_INTERVAL) { break; }
+        tick();
         let dead=active.as_ref().is_some_and(|w|w.thread.is_finished());
         #[cfg(test)]
         let failure=state.fail_probe.load(Ordering::Acquire);

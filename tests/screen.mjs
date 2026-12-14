@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-const nodes=new Map, loads=[];
+const nodes=new Map, loads=[], removed=[];
 class Node {
   constructor(id){this.id=id;this.dataset={};this.hidden=true;this.className='scene-thumb';}
   removeAttribute(k){delete this[k];}
@@ -20,7 +20,7 @@ class FakeWS {
 }
 const context=vm.createContext({
   location:{hash:'#0123456789abcdef0123456789abcdef',pathname:'/',search:'',host:'127.0.0.1'},
-  history:{replaceState(){}},sessionStorage:{setItem(){}},setTimeout(f,ms){const id=++nextTimer;timers.set(id,{f,ms});return id;},clearTimeout(id){timers.delete(id);},
+  history:{replaceState(){}},sessionStorage:{setItem(){},removeItem(k){removed.push(k);}},setTimeout(f,ms){const id=++nextTimer;timers.set(id,{f,ms});return id;},clearTimeout(id){timers.delete(id);},
   WebSocket:FakeWS,Image:FakeImage,document:{getElementById(id){return nodes.get(id);}},
 });
 vm.runInContext(readFileSync(new URL('../web/screen.js',import.meta.url),'utf8'),context);
@@ -71,3 +71,8 @@ assert.equal(nodes.get('program').dataset.active,'false');
 runTimer(700);
 assert.notEqual(FakeWS.current,reconnect,'a stuck TCP close cannot prevent reconnect');
 assert.equal(FakeWS.current.url,live.url,'reconnect needs no new QR');
+FakeWS.current.fire('close',{code:1008,reason:'Tally access key changed'});
+assert.equal(nodes.get('signal').textContent,'Cambió la clave. Escanea el nuevo QR de OBS');
+assert.deepEqual(removed,['tally-key']);
+assert.equal(timers.size,0,'A rotated key does not retry with old credentials');
+console.log('Browser state: a revoked key clears the listener and asks for the new QR.');

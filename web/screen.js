@@ -53,7 +53,15 @@ function connect(){
     thumbnail("program",s.program?s.program_image:null);
     thumbnail("preview",s.studio&&s.preview?s.preview_image:null);
   });
-  current.addEventListener("close",()=>lost(current));
+  current.addEventListener("close",ev=>{
+    if(ws===current&&ev?.code===1008&&ev.reason==="Tally access key changed"){
+      ws=null;key="";clearTimeout(retry);
+      try { sessionStorage.removeItem("tally-key"); } catch {}
+      offline("Cambió la clave. Escanea el nuevo QR de OBS");
+      return;
+    }
+    lost(current);
+  });
   current.addEventListener("error",()=>lost(current));
 }
 connect();

@@ -21,7 +21,7 @@ type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
 #[derive(Clone)]
 pub(crate) struct Project {
-    pub(crate) key: Arc<str>,
+    pub(crate) key: watch::Receiver<Arc<str>>,
     pub(crate) host: Arc<str>,
     pub(crate) alt: Arc<str>,
     pub(crate) snapshots: watch::Receiver<View>,
@@ -55,7 +55,7 @@ fn asset(content_type: &'static str, body: &'static str) -> Reply {
     response
 }
 fn thumbnail(st: &Project, path: &str, query: &str) -> Reply {
-    if !key_valid(query, &st.key) {
+    if !key_valid(query, &st.key.borrow()) {
         return reply(StatusCode::FORBIDDEN);
     }
     let Some((name, revision)) = path.split_once('/') else { return reply(StatusCode::NOT_FOUND) };
@@ -96,7 +96,8 @@ fn route(mut request: Request<Incoming>, st: Project, peer: std::net::IpAddr) ->
         "/screen.css" => asset("text/css; charset=utf-8", include_str!("../web/screen.css")),
         "/screen.js" => asset("text/javascript; charset=utf-8", include_str!("../web/screen.js")),
         "/tally" => {
-            if !key_valid(query, &st.key) || only(headers, header::ORIGIN) != Some(format!("http://{host}").as_str()) {
+            let mut keys=st.key.clone();
+            if !key_valid(query, &keys.borrow_and_update()) || only(headers, header::ORIGIN) != Some(format!("http://{host}").as_str()) {
                 return reply(StatusCode::FORBIDDEN);
             }
             if request.version() != Version::HTTP_11
@@ -124,7 +125,7 @@ fn route(mut request: Request<Incoming>, st: Project, peer: std::net::IpAddr) ->
                     let limits = WebSocketConfig::default().max_message_size(Some(1024))
                         .max_frame_size(Some(1024)).write_buffer_size(0).max_write_buffer_size(16 * 1024);
                     let socket = WebSocketStream::from_raw_socket(TokioIo::new(io), WsRole::Server, Some(limits)).await;
-                    serve_socket(socket, st.snapshots, st.stopping, st.use_producer).await;
+                    serve_socket(socket, st.snapshots, st.stopping, keys, st.use_producer).await;
                 }
             });
             let mut response = reply(StatusCode::SWITCHING_PROTOCOLS);
@@ -190,10 +191,14 @@ pub(crate) async fn serve(listener: TcpListener, project: Project, stopped: ones
 async fn wait_until_stopping(stopping: &mut watch::Receiver<bool>) {
     let _ = stopping.wait_for(|value| *value).await;
 }
-async fn serve_socket(mut socket: Socket, mut snapshots: watch::Receiver<View>, mut stopping: watch::Receiver<bool>, use_producer:bool) {
+async fn serve_socket(mut socket: Socket, mut snapshots: watch::Receiver<View>, mut stopping: watch::Receiver<bool>, mut keys: watch::Receiver<Arc<str>>, use_producer:bool) {
     let cadence = Duration::from_secs(1);
     if *stopping.borrow() {
         close_for_exit(&mut socket).await;
+        return;
+    }
+    if keys.has_changed().unwrap_or(true) {
+        close_for_rotation(&mut socket).await;
         return;
     }
     if !send_snapshot(&mut socket, &mut snapshots, use_producer).await {
@@ -205,6 +210,7 @@ async fn serve_socket(mut socket: Socket, mut snapshots: watch::Receiver<View>, 
         tokio::select! {
             biased;
             _ = wait_until_stopping(&mut stopping) => { close_for_exit(&mut socket).await; break },
+            _ = keys.changed() => { close_for_rotation(&mut socket).await; break },
             incoming = socket.next() => match incoming {
                 Some(Ok(Message::Pong(_))) => continue,
                 // Tungstenite queues the reply automatically; flush it before waiting.
@@ -220,6 +226,11 @@ async fn serve_socket(mut socket: Socket, mut snapshots: watch::Receiver<View>, 
         }
         if !send_snapshot(&mut socket, &mut snapshots, use_producer).await { break }
     }
+}
+async fn close_for_rotation(socket: &mut Socket) {
+    let _ = tokio::time::timeout(Duration::from_millis(150), socket.send(Message::Close(Some(CloseFrame {
+        code: CloseCode::Policy, reason: "Tally access key changed".into(),
+    })))).await;
 }
 async fn close_for_exit(socket: &mut Socket) {
     let _ = tokio::time::timeout(Duration::from_millis(150), socket.send(Message::Close(Some(CloseFrame {

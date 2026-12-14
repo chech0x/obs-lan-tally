@@ -14,6 +14,7 @@ extern uint32_t tally_preferred_ipv4(void);
 @property(strong) NSButton *toggle;
 @property(strong) NSButton *sendLinkButton;
 @property(strong) NSButton *switchQR;
+@property(strong) NSButton *rotateKey;
 @property(assign) BOOL fallback;
 @property(assign) BOOL online;
 @property(assign) int lastHealth;
@@ -42,6 +43,7 @@ extern uint32_t tally_preferred_ipv4(void);
     self.mdns.stringValue=active?[self url:YES]:@"";
     self.ip.stringValue=active?[self url:NO]:@"";
     self.sendLinkButton.enabled=active;
+    self.rotateKey.enabled=active;
     self.switchQR.enabled=active&&self.mdns.stringValue.length>0;
     self.switchQR.title=self.fallback?@"Mostrar QR mDNS":@"Mostrar QR por IP";
     self.qr.image=nil;
@@ -115,6 +117,23 @@ extern uint32_t tally_preferred_ipv4(void);
     }
     [self finishStart:result];
 }
+- (void)rotate:(id)sender {
+    (void)sender;
+    if(!tally_unix_active())return;
+    NSAlert *prompt=[NSAlert new];
+    prompt.messageText=@"¿Renovar la clave de acceso?";
+    prompt.informativeText=@"El enlace y QR anteriores dejarán de funcionar. Quienes estén conectados tendrán que escanear el nuevo QR. Tally seguirá activo.";
+    [prompt addButtonWithTitle:@"Cancelar"];
+    [prompt addButtonWithTitle:@"Renovar clave"];
+    if([prompt runModal]!=NSAlertSecondButtonReturn)return;
+    if(!tally_rotate_key(true)){
+        self.status.stringValue=@"No se guardó la nueva clave. Tu enlace no cambió.";
+        return;
+    }
+    (void)tally_key_changed();
+    [self refresh];
+    self.status.stringValue=@"Clave renovada. Comparte el nuevo QR.";
+}
 - (void)handleCopy:(id)sender {
     (void)sender;
     NSString *link=self.mdns.stringValue.length?self.mdns.stringValue:self.ip.stringValue;
@@ -156,11 +175,16 @@ extern uint32_t tally_preferred_ipv4(void);
     NSStackView *buttons=[NSStackView stackViewWithViews:@[self.toggle,self.sendLinkButton,self.switchQR]];
     buttons.orientation=NSUserInterfaceLayoutOrientationHorizontal;[stack addArrangedSubview:buttons];
     NSButton *pin=[NSButton checkboxWithTitle:@"Siempre encima" target:self action:@selector(pin:)];
-    pin.state=NSControlStateValueOn;[stack addArrangedSubview:pin];
+    self.rotateKey=[NSButton buttonWithTitle:@"Renovar clave" target:self action:@selector(rotate:)];
+    self.rotateKey.controlSize=NSControlSizeSmall;
+    pin.state=NSControlStateValueOn;
+    NSStackView *settings=[NSStackView stackViewWithViews:@[pin,self.rotateKey]];
+    settings.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+    [stack addArrangedSubview:settings];
     __weak TallyPanel *weakSelf=self;
     self.health=[NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(__unused NSTimer *timer){
         TallyPanel *owner=weakSelf;
-        if(owner.online){BOOL active=tally_unix_active();if(!active||tally_health()!=owner.lastHealth)[owner refresh];}
+        if(owner.online){BOOL active=tally_unix_active();if(!active||tally_health()!=owner.lastHealth||tally_key_changed())[owner refresh];}
     }];
     [panel center];return panel;
 }

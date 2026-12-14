@@ -48,6 +48,8 @@ En ambos Mac, el paquete instala el plugin en `~/Library/Application Support/obs
 
 Si el puerto habitual **8773** está ocupado, sigue las alternativas del panel. En Windows y macOS, si reconoce otra instancia compatible de Tally del mismo usuario, puedes detener solo ese servicio para reutilizar el puerto o dejarlo activo y elegir otro puerto. No se cierra OBS ni se detienen procesos desconocidos. Comparte el QR que corresponda al puerto elegido.
 
+En Windows y macOS, Tally conserva la clave de acceso y el nombre mDNS principal al detener o volver a iniciar OBS. **Renovar clave** invalida los enlaces anteriores y desconecta a sus visitantes sin apagar Tally. Comparte el QR nuevo solo con quienes deban ver las escenas. El primer inicio tras actualizar crea una identidad nueva: las versiones anteriores no guardaban la clave. Un cambio de IP o de puerto alternativo puede cambiar el enlace por IP.
+
 ## 3. Escanea el QR desde el celular
 
 1. Conecta el computador y el celular a la **misma red local**. El computador puede estar por cable y el celular por Wi-Fi.
@@ -61,7 +63,7 @@ El QR contiene la clave de la sesión y da acceso a los nombres y miniaturas. Co
 - **PROGRAM, rojo:** escena al aire. Haz una transición en OBS y comprueba que el nombre cambie en el teléfono.
 - **PREVIEW, verde:** siguiente escena en Modo estudio. Cambiarla no cambia lo que está al aire.
 - **Miniaturas:** son fotos del momento del cambio, no video en vivo. El nombre y el color se actualizan primero.
-- **Sin señal:** se apagan los colores y se retiran las miniaturas anteriores. Si Tally se recupera automáticamente mientras la misma sesión de OBS sigue abierta, el teléfono reconecta con **el mismo dominio, puerto y clave**. Si detienes Tally tú o cierras OBS, no se reinicia solo. Escanea el nuevo QR cuando inicies una sesión distinta.
+- **Sin señal:** se apagan los colores y se retiran las miniaturas anteriores. Si Tally se recupera automáticamente mientras la misma sesión de OBS sigue abierta, el teléfono reconecta con **el mismo dominio, puerto y clave**. Si detienes Tally tú o cierras OBS, no se reinicia solo. En Windows y macOS, al volver a iniciarlo puedes seguir usando el enlace principal anterior si conservaste el mismo puerto y la misma clave.
 
 <img src="docs/images/tally-mobile-connected.png" alt="Tally conectado: Cámara 1 al aire en rojo y Cámara 2 en Preview en verde" width="310">
 <img src="docs/images/tally-mobile-offline.png" alt="Tally sin señal: las dos tarjetas sin color ni miniaturas" width="310">
